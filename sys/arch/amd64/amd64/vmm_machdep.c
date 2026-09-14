@@ -7413,7 +7413,8 @@ vmm_update_pvclock(struct vcpu *vcpu)
 		pvclock_ti->ti_tsc_shift = 12;
 		pvclock_ti->ti_tsc_to_system_mul =
 		    vcpu->vc_pvclock_system_tsc_mul;
-		pvclock_ti->ti_flags = PVCLOCK_FLAG_TSC_STABLE;
+		/* Non-atomic per-entry re-anchor; cannot promise stability. */
+		pvclock_ti->ti_flags = 0;
 
 		/* END (must be even) */
 		pvclock_ti->ti_version &= ~0x1;
