@@ -2326,9 +2326,12 @@ ena_start(struct ifqueue *ifq)
 			/*
 			 * A completion the interrupt reaped since then found
 			 * the queue running and did not restart it, so look
-			 * again once the queue is marked as stopped.
+			 * again once the queue is marked as stopped.  The
+			 * barrier, with the one in ena_intr_queue(), makes
+			 * one side see what the other has stored.
 			 */
 			ifq_set_oactive(ifq);
+			membar_sync();
 			if (!ena_com_sq_have_enough_space(eq->eq_tx_sq,
 			    eq->eq_sc->sc_tx_max_bufs + 2))
 				break;
@@ -2454,8 +2457,12 @@ ena_intr_queue(void *arg)
 	for (pass = 0; pass < ENA_CLEANUP_PASSES; pass++) {
 		rx = ena_rxeof(eq);
 		tx = ena_txeof(eq);
-		if (tx > 0 && ifq_is_oactive(eq->eq_ifq))
-			ifq_restart(eq->eq_ifq);
+		if (tx > 0) {
+			/* Free the ring before reading ena_start()'s mark. */
+			membar_sync();
+			if (ifq_is_oactive(eq->eq_ifq))
+				ifq_restart(eq->eq_ifq);
+		}
 		work |= rx | tx;
 		if (rx < ENA_RX_CLEANUP_BUDGET && tx < ENA_TX_CLEANUP_BUDGET)
 			break;

@@ -114,6 +114,7 @@ static struct ena_com_io_cq cq;
 static int mbufs, messages, meta_descs, defrags, defrag_fails;
 static int rx_pending, rx_passes;
 static int lock_errors, stop_hook;
+static int marked, reaped, order_errors;
 struct ena_queue;
 int ena_txeof(struct ena_queue *);
 int ena_intr_queue(void *);
@@ -283,6 +284,17 @@ mtx_leave(int *mtx)
 }
 
 /*
+ * ena_start() marks the queue and then reads the ring; the interrupt frees
+ * the ring and then reads the mark.  Each needs a barrier between its
+ * store and its load, or both can miss the other's store.
+ */
+static void
+membar_sync(void)
+{
+	marked = reaped = 0;
+}
+
+/*
  * With stop_hook set, the device completes everything in flight and its
  * interrupt runs just before the queue is marked as stopped.
  */
@@ -298,17 +310,21 @@ ifq_set_oactive(struct ifqueue *q)
 		ena_intr_queue(q->ifq_softc);
 	}
 	q->ifq_oactive = 1;
+	marked = 1;
 }
 
 static void
 ifq_clr_oactive(struct ifqueue *q)
 {
 	q->ifq_oactive = 0;
+	marked = 0;
 }
 
 static unsigned int
 ifq_is_oactive(struct ifqueue *q)
 {
+	if (reaped)
+		order_errors++;
 	return q->ifq_oactive;
 }
 
@@ -342,6 +358,8 @@ ena_com_sq_have_enough_space(struct ena_com_io_sq *s, uint16_t descs)
 {
 	uint16_t used = s->tail - s->next_to_comp;
 
+	if (marked)
+		order_errors++;
 	return RING - 1 - used >= descs;
 }
 
@@ -374,6 +392,7 @@ static void
 ena_com_comp_ack(struct ena_com_io_sq *s, uint16_t descs)
 {
 	s->next_to_comp += descs;
+	reaped = 1;
 }
 
 /* As the HAL: only a well-formed completion moves the head. */
@@ -435,6 +454,7 @@ setup(unsigned int max_bufs, uint32_t max_mtu)
 	memset(&cq, 0, sizeof(cq));
 	mbufs = messages = defrags = defrag_fails = rx_pending = rx_passes = 0;
 	lock_errors = stop_hook = 0;
+	marked = reaped = order_errors = 0;
 	meta_descs = 1;
 	sc.sc_up = 1;
 	sc.sc_reset_tq = &sc;
@@ -641,6 +661,25 @@ run_stop_race(void)
 	return result("ring reaped while the queue was being stopped", ok);
 }
 
+/*
+ * Stopping the queue and restarting it from the interrupt: a barrier sits
+ * between the mark and the second look at the ring, and between freeing
+ * the ring and reading the mark.
+ */
+static int
+run_order(void)
+{
+	bool ok;
+
+	setup(ENA_PKT_MAX_BUFS, 9001);
+	xmit(RING / 2 + 64, 1, 100);
+	ok = ifq.ifq_oactive && order_errors == 0;
+	complete(inflight());
+	ena_intr_queue(&eq);
+	ok = ok && !ifq.ifq_oactive && order_errors == 0 && consistent();
+	return result("stop and restart are ordered by barriers", ok);
+}
+
 /* The vector is rearmed with the intervals negotiated with the device. */
 static int
 run_rearm(const char *name, unsigned int rx, unsigned int tx)
@@ -738,6 +777,7 @@ main(void)
 	failed += run_bounded();
 	failed += run_reap();
 	failed += run_stop_race();
+	failed += run_order();
 	failed += run_rearm("rearm with the negotiated intervals", 5, 16);
 	failed += run_rearm("rearm without interrupt moderation", 0, 0);
 	failed += run_chain("chain at the device limit", 4, 4, 0, 0);
@@ -747,6 +787,6 @@ main(void)
 	failed += run_mtu("frame at the largest MTU", ENA_PKT_MAX_BUFS, 9216,
 	    5);
 	failed += run_mtu("frame at the largest MTU, one buffer", 1, 9216, 5);
-	printf("failed=%d cases=20\n", failed);
+	printf("failed=%d cases=21\n", failed);
 	return failed != 0;
 }
