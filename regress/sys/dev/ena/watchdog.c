@@ -27,7 +27,7 @@ struct ena_softc {
 	struct ena_com_dev *sc_ena_dev;
 	struct ena_queue *sc_queues;
 	unsigned int sc_nqueues;
-	int sc_admin_initialized, sc_up, sc_reset_task, sc_tick;
+	int sc_admin_initialized, sc_up, sc_recover, sc_reset_task, sc_tick;
 	void *sc_reset_tq;
 	uint64_t sc_keep_alive_ts, sc_keep_alive_timeout;
 };

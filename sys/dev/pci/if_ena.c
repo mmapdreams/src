@@ -212,6 +212,7 @@ void	ena_tick(void *);
 void	ena_reset_task(void *);
 void	ena_link_task(void *);
 void	ena_link_update(struct ena_softc *);
+void	ena_recover_later(struct ena_softc *, int);
 
 /* dmamem helper for glue-owned rings */
 int	ena_dmamem_alloc(struct ena_softc *, struct ena_dmamem *,
@@ -1181,6 +1182,8 @@ ena_ioctl(struct ifnet *ifp, u_long cmd, caddr_t data)
 		} else {
 			if (ISSET(ifp->if_flags, IFF_RUNNING))
 				ena_stop(sc);
+			else
+				timeout_del(&sc->sc_tick);
 		}
 		break;
 	case SIOCSIFMTU:
@@ -1314,13 +1317,15 @@ ena_init(struct ena_softc *sc)
 	    sc->sc_io_unacked) {
 		rc = ena_reset_device(sc);
 		if (rc != 0)
-			return (rc);
+			goto fail;
 	}
 
 	rc = ena_create_io_queues(sc);
 	if (rc != 0) {
-		printf("%s: failed to create IO queues\n", ENA_DEVNAME(sc));
-		return (rc);
+		if (!sc->sc_recover)
+			printf("%s: failed to create IO queues\n",
+			    ENA_DEVNAME(sc));
+		goto fail;
 	}
 
 	/* Flush the RSS table now that the RX queues exist (best-effort). */
@@ -1389,6 +1394,10 @@ ena_init(struct ena_softc *sc)
 	timeout_add_sec(&sc->sc_tick, 1);
 
 	return (0);
+
+fail:
+	ena_recover_later(sc, rc);
+	return (rc);
 }
 
 void
@@ -2332,8 +2341,12 @@ ena_tick(void *arg)
 	uint64_t now, timeout;
 	unsigned int i;
 
-	if (!sc->sc_up)
+	if (!sc->sc_up) {
+		/* Not running because a recovery failed: try it again. */
+		if (sc->sc_recover && sc->sc_reset_tq != NULL)
+			task_add(sc->sc_reset_tq, &sc->sc_reset_task);
 		return;
+	}
 
 	/* Keep-alive deadline from ena_admin_init; 0 disables it. */
 	now = getnsecuptime();
@@ -2403,6 +2416,25 @@ ena_watchdog(struct ifnet *ifp)
 	 */
 }
 
+/*
+ * The device could not be brought up.  Report the link down and have
+ * ena_tick() ask for another attempt, further apart each time: an attempt
+ * holds the net lock while it waits on the device.
+ */
+void
+ena_recover_later(struct ena_softc *sc, int error)
+{
+	if (sc->sc_recover == 0 || sc->sc_recover_error != error)
+		printf("%s: device recovery failed: %d\n", ENA_DEVNAME(sc),
+		    error);
+	sc->sc_recover_error = error;
+	if (sc->sc_recover <= ENA_RECOVER_MAX_SHIFT)
+		sc->sc_recover++;
+
+	ena_link_update(sc);
+	timeout_add_sec(&sc->sc_tick, 1 << (sc->sc_recover - 1));
+}
+
 void
 ena_reset_task(void *arg)
 {
@@ -2413,18 +2445,16 @@ ena_reset_task(void *arg)
 
 	NET_LOCK();
 	s = splnet();
-	if (ISSET(ifp->if_flags, IFF_RUNNING)) {
-		for (i = 0; i < sc->sc_nqueues; i++)
-			sc->sc_queues[i].eq_kst_resets++;
+	if (ISSET(ifp->if_flags, IFF_RUNNING) ||
+	    (sc->sc_recover && ISSET(ifp->if_flags, IFF_UP))) {
+		if (ISSET(ifp->if_flags, IFF_RUNNING)) {
+			for (i = 0; i < sc->sc_nqueues; i++)
+				sc->sc_queues[i].eq_kst_resets++;
+		}
 		error = ena_reset_device(sc);
-		if (error == 0)
-			error = ena_init(sc);
-		if (error != 0) {
-			sc->sc_recover = 1;
-			ena_link_update(sc);
-			printf("%s: device recovery failed: %d\n",
-			    ENA_DEVNAME(sc), error);
-		} else {
+		if (error != 0)
+			ena_recover_later(sc, error);
+		else if (ena_init(sc) == 0) {
 			/*
 			 * Every trigger announces itself with ", resetting";
 			 * without this the log cannot tell a recovery that

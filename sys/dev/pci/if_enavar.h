@@ -76,6 +76,7 @@
  * is the only liveness check that can see a wedged IO ring.
  */
 #define ENA_TX_STALL_TICKS	6
+#define ENA_RECOVER_MAX_SHIFT	6	/* retry a failed recovery every 64s */
 
 #define ENA_RX_REFILL_THRESH_DIVIDER	8
 
@@ -241,6 +242,7 @@ struct ena_softc {
 	int			 sc_link_state;
 	int			 sc_link_pending;
 	int			 sc_recover;	/* recoveries failed since last up */
+	int			 sc_recover_error; /* what the last one returned */
 	struct task		 sc_link_task;
 
 	struct timeout		 sc_tick;	/* 1Hz keep-alive watchdog */

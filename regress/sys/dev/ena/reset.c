@@ -11,6 +11,11 @@
 #include <string.h>
 
 typedef uint16_t u16;
+typedef unsigned long u_long;
+typedef char *caddr_t;
+
+enum { SIOCSIFADDR = 1, SIOCSIFFLAGS, SIOCSIFMTU, SIOCGIFMEDIA, SIOCSIFMEDIA,
+    SIOCGIFRXR };
 
 #define NQ 2				/* queue pairs */
 #define ENA_TOTAL_NUM_QUEUES (2 * NQ)
@@ -18,6 +23,9 @@ typedef uint16_t u16;
 #define ENA_IO_RXQ_IDX(q) (2 * (q) + 1)
 #define ENA_COM_INVAL EINVAL
 #define ENA_RX_RING_LWM 64
+#define ENA_TX_STALL_TICKS 6
+#define ENA_RECOVER_MAX_SHIFT 6
+#define ENA_MIN_MTU 128
 #define ETHER_ADDR_LEN 6
 #define IFF_UP 1
 #define IFF_RUNNING 2
@@ -57,15 +65,20 @@ struct ena_eth_io_intr_reg { int unused; };
 struct ifqueue { int unused; };
 struct if_rxring { int unused; };
 struct mutex { int unused; };
+struct timeout { int armed, delay; };
 struct ifnet {
 	int if_flags, if_link_state;
-	unsigned int if_mtu;
+	unsigned int if_mtu, if_hardmtu;
 	struct ifqueue *if_ifqs[NQ];
 	void *if_softc;
 };
+struct ifreq { unsigned int ifr_mtu; void *ifr_data; };
+struct if_rxrinfo { int unused; };
 struct ifmediareq { int ifm_status, ifm_active; };
 struct ena_queue {
 	unsigned int eq_idx, eq_rx_ring_size, eq_kst_resets;
+	unsigned int eq_tx_prod, eq_tx_cons, eq_tx_stall_ticks;
+	uint64_t eq_tx_completions, eq_tx_stall_last;
 	struct ena_com_io_sq *eq_tx_sq, *eq_rx_sq;
 	struct ena_com_io_cq *eq_tx_cq, *eq_rx_cq;
 	struct if_rxring eq_rx_ring;
@@ -80,10 +93,12 @@ struct ena_softc {
 	unsigned int sc_tx_offload_cap;
 	unsigned int sc_admin_up;
 	int sc_admin_initialized, sc_rss_ready, sc_up, sc_dev_quiesced;
-	int sc_io_unacked, sc_tick;
-	int sc_link_state, sc_link_pending, sc_recover;
-	uint64_t sc_keep_alive_ts;
-	void *sc_admin_ih;
+	int sc_io_unacked;
+	int sc_link_state, sc_link_pending, sc_recover, sc_recover_error;
+	int sc_media, sc_reset_task;
+	struct timeout sc_tick;
+	uint64_t sc_keep_alive_ts, sc_keep_alive_timeout;
+	void *sc_admin_ih, *sc_reset_tq;
 };
 struct ena_com_dev_get_features_ctx {
 	struct { unsigned char mac_addr[6]; unsigned int max_mtu; } dev_attr;
@@ -97,6 +112,8 @@ static int reset_error, init_error, feature_changed;
 /* What happened. */
 static int resets, admin_inits, interrupts, violations, failed;
 static int clusters_freed;
+static int task_pending;
+static uint64_t now_ns;
 static int admin_live;
 static struct ena_softc *current;
 static struct ifqueue ifqs[NQ];
@@ -124,6 +141,9 @@ int ena_intr_admin(void *);
 void ena_link_update(struct ena_softc *);
 void ena_link_task(void *);
 void ena_media_status(struct ifnet *, struct ifmediareq *);
+void ena_recover_later(struct ena_softc *, int);
+void ena_tick(void *);
+int ena_ioctl(struct ifnet *, u_long, caddr_t);
 
 int splnet(void) { return 0; }
 void splx(int s) { (void)s; }
@@ -131,8 +151,16 @@ unsigned int atomic_load_int(unsigned int *p) { return *p; }
 void atomic_store_int(unsigned int *p, unsigned int v) { *p = v; }
 void intr_barrier(void *p) { (void)p; }
 void if_link_state_change(struct ifnet *p) { (void)p; }
-uint64_t getnsecuptime(void) { return 0; }
-void timeout_add_sec(int *t, int s) { (void)s; *t = 1; }
+uint64_t getnsecuptime(void) { return now_ns; }
+void timeout_add_sec(struct timeout *t, int s) { t->armed = 1; t->delay = s; }
+void timeout_del(struct timeout *t) { t->armed = 0; }
+void task_add(void *tq, int *t) { (void)tq; (void)t; task_pending = 1; }
+int ifmedia_ioctl(struct ifnet *i, struct ifreq *r, int *m, u_long c)
+{ (void)i; (void)r; (void)m; (void)c; return 0; }
+int ether_ioctl(struct ifnet *i, void *a, u_long c, caddr_t d)
+{ (void)i; (void)a; (void)c; (void)d; return 0; }
+int ena_rxrinfo(struct ena_softc *s, struct if_rxrinfo *r)
+{ (void)s; (void)r; return 0; }
 void mtx_enter(struct mutex *m) { (void)m; }
 void mtx_leave(struct mutex *m) { (void)m; }
 void if_rxr_init(struct if_rxring *r, int l, int h) { (void)r; (void)l; (void)h; }
@@ -169,7 +197,7 @@ ena_quiesce(struct ena_softc *sc)
 {
 	sc->sc_up = 0;
 	sc->sc_arpcom.ac_if.if_flags &= ~IFF_RUNNING;
-	sc->sc_tick = 0;
+	timeout_del(&sc->sc_tick);
 }
 
 /* An admin command: 0 when the device carried it out. */
@@ -382,7 +410,11 @@ setup(void)
 	sc.sc_rss_ready = 1;
 	sc.sc_arpcom.ac_if.if_flags = IFF_UP;
 	sc.sc_arpcom.ac_if.if_mtu = 1500;
+	sc.sc_arpcom.ac_if.if_hardmtu = 9000;
 	sc.sc_arpcom.ac_if.if_softc = &sc;
+	sc.sc_reset_tq = &sc;
+	task_pending = 0;
+	now_ns = 0;
 	dev.running = true;
 	admin_wedged = admin_refuse = reset_error = init_error = 0;
 	feature_changed = 0;
@@ -390,6 +422,36 @@ setup(void)
 	admin_live = 1;
 	if (ena_init(&sc) != 0 || violations != 0)
 		printf("  setup failed\n");
+}
+
+/* Let time pass: the tick fires when due and queued recoveries run. */
+static void
+advance(int sec)
+{
+	while (sec-- > 0) {
+		now_ns += 1000000000ULL;
+		if (sc.sc_tick.armed && --sc.sc_tick.delay <= 0) {
+			sc.sc_tick.armed = 0;
+			ena_tick(&sc);
+		}
+		if (task_pending) {
+			task_pending = 0;
+			ena_reset_task(&sc);
+		}
+	}
+}
+
+/* ifconfig up / down */
+static int
+ifconfig(int up)
+{
+	struct ifnet *ifp = &sc.sc_arpcom.ac_if;
+
+	if (up)
+		ifp->if_flags |= IFF_UP;
+	else
+		ifp->if_flags &= ~IFF_UP;
+	return ena_ioctl(ifp, SIOCSIFFLAGS, NULL);
 }
 
 /* The device announces its link; the admin handler queues the link task. */
@@ -541,6 +603,49 @@ main(void)
 	ena_init(&sc);
 	result("retry that works: link reported up again", running() &&
 	    active());
+
+	/* nobody at the console */
+	setup();
+	link_event(LINK_STATE_FULL_DUPLEX);
+	reset_error = ETIMEDOUT;
+	ena_reset_task(&sc);
+	advance(20);
+	result("device silent for 20s: recovery is tried again, less often",
+	    !running() && !active() && resets >= 4 && resets <= 6);
+	reset_error = 0;
+	advance(30);
+	result("device answers again: recovered without the operator",
+	    running() && active() && !sc.sc_recover);
+
+	setup();
+	reset_error = ETIMEDOUT;
+	ena_reset_task(&sc);
+	advance(3600);
+	result("device silent for an hour: attempts stay bounded",
+	    !running() && resets >= 30 && resets <= 70);
+
+	setup();
+	reset_error = ETIMEDOUT;
+	ena_reset_task(&sc);
+	advance(5);
+	ifconfig(0);
+	resets = 0;
+	advance(600);
+	result("ifconfig down while it fails: retries stop", resets == 0 &&
+	    !running());
+	reset_error = 0;
+	result("ifconfig up once it answers: comes up", ifconfig(1) == 0 &&
+	    running());
+
+	setup();
+	ifconfig(0);
+	sc.sc_admin_up = 0;
+	reset_error = ETIMEDOUT;
+	result("ifconfig up on a device that does not reset: fails",
+	    ifconfig(1) != 0 && !running());
+	reset_error = 0;
+	advance(10);
+	result("and comes up by itself once the device answers", running());
 
 	setup();
 	init_error = EIO;
