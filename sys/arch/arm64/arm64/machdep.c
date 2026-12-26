@@ -834,6 +834,7 @@ initarm(struct arm64_bootparams *abp)
 	paddr_t memstart, memend;
 	paddr_t startpa, endpa, pa;
 	vaddr_t vstart, va;
+	vsize_t size;
 	struct fdt_head *fh;
 	void *config = abp->arg2;
 	void *fdt = NULL;
@@ -1091,6 +1092,19 @@ initarm(struct arm64_bootparams *abp)
 		    atop(start), atop(end), 0);
 		physmem += atop(end - start);
 	}
+
+	/*
+	 * The vm_page structures, the malloc(9) arena, the buffer map
+	 * and the memory of the kernel's pools all take kernel virtual
+	 * address space in proportion to physical memory.  Let the
+	 * kernel map span half as much address space as there is
+	 * memory if that is more than the default.
+	 */
+	size = roundup(ptoa(physmem) / 2, L1_SIZE);
+	if (size > VM_MAX_KERNEL_ADDRESS - VM_MIN_KERNEL_ADDRESS)
+		virtual_end = VM_MAX_KERNEL_ADDRESS;
+	else if (VM_MIN_KERNEL_ADDRESS + size - 1 > virtual_end)
+		virtual_end = VM_MIN_KERNEL_ADDRESS + size - 1;
 
 	kmeminit_nkmempages();
 

@@ -95,8 +95,19 @@
 #ifdef _KERNEL
 #define	VM_MIN_STACK_ADDRESS	(3ULL << (USER_SPACE_BITS - 2))
 #endif
+/*
+ * VM_MAX_KERNEL_ADDRESS is as far as the kernel map can reach: all
+ * but the last 1GB of what the kernel's level 1 table maps.  The
+ * kernel map ends at virtual_end, which initarm() sets from the
+ * amount of physical memory.
+ */
 #define	VM_MIN_KERNEL_ADDRESS	((vaddr_t)0xffffff8000000000ULL)
-#define	VM_MAX_KERNEL_ADDRESS	((vaddr_t)0xffffff83ffffffffULL)
+#define	VM_MAX_KERNEL_ADDRESS	((vaddr_t)0xffffffffbfffffffULL)
+
+#if defined(_KERNEL) && !defined(_LOCORE)
+extern vaddr_t virtual_end;
+#define	VM_KERNEL_SPACE_SIZE	(virtual_end - VM_MIN_KERNEL_ADDRESS)
+#endif
 
 /* virtual sizes (bytes) for various kernel submaps */
 #define	VM_PHYS_SIZE		(USRIOSIZE*PAGE_SIZE)
