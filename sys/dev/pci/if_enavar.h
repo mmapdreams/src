@@ -236,6 +236,7 @@ struct ena_softc {
 	unsigned int		 sc_rx_ring_size;
 	uint32_t		 sc_max_mtu;
 	uint32_t		 sc_tx_offload_cap;
+	uint8_t			 sc_dev_enaddr[ETHER_ADDR_LEN]; /* device's own */
 
 	/* AENQ-driven liveness + link state. */
 	uint64_t		 sc_keep_alive_ts;	/* nsec uptime */

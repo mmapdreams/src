@@ -105,6 +105,7 @@ struct ena_softc {
 	void *sc_admin_ih, *sc_reset_tq;
 	int sc_pc, sc_tag;
 	uint32_t sc_pci_id;
+	unsigned char sc_dev_enaddr[ETHER_ADDR_LEN];
 };
 struct ena_com_dev_get_features_ctx {
 	struct { unsigned char mac_addr[6]; unsigned int max_mtu; } dev_attr;
@@ -707,6 +708,12 @@ main(void)
 	result("changed device identity is rejected", !running() &&
 	    !sc.sc_admin_up && !dev.running && admin_live &&
 	    dev_queues() == 0);
+
+	setup();
+	sc.sc_arpcom.ac_enaddr[0] = 2;		/* ifconfig lladdr, trunk(4) */
+	ena_reset_task(&sc);
+	result("recovery with the lladdr changed: same device, accepted",
+	    running() && resets == 1);
 
 	setup();
 	ena_stop(&sc);
