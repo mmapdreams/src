@@ -100,7 +100,7 @@ struct ena_tx_buf {
 	struct mbuf		*etx_mbuf;
 	bus_dmamap_t		 etx_map;
 	struct ena_com_buf	 etx_bufs[ENA_PKT_MAX_BUFS];
-	uint16_t		 etx_nb_hw_desc;	/* SQ descriptors posted for this packet */
+	uint16_t		 etx_nb_hw_desc;	/* SQ descs posted */
 };
 
 /* Per-slot software state for an RX descriptor. */
@@ -130,14 +130,14 @@ struct ena_queue {
 	uint16_t		*eq_tx_free_ids;
 	unsigned int		 eq_tx_ring_size;
 	unsigned int		 eq_tx_push_max;	/* 0 unless LLQ */
-	uint8_t			*eq_tx_push_buf;	/* eq_tx_push_max bytes, LLQ */
+	uint8_t			*eq_tx_push_buf;	/* LLQ header copy */
 	unsigned int		 eq_tx_prod;	/* next req_id to use */
 	unsigned int		 eq_tx_cons;	/* next completion to reap */
 
 	/* IO-progress watchdog state (ena_tick); see ENA_TX_STALL_TICKS. */
-	uint64_t		 eq_tx_completions; /* reaped TX descs, monotonic */
-	uint64_t		 eq_tx_stall_last;  /* eq_tx_completions at last tick */
-	unsigned int		 eq_tx_stall_ticks; /* ticks stalled w/ TX in flight */
+	uint64_t		 eq_tx_completions; /* reaped, monotonic */
+	uint64_t		 eq_tx_stall_last; /* as of last tick */
+	unsigned int		 eq_tx_stall_ticks; /* ticks stalled */
 
 	/* RX */
 	struct ifiqueue		*eq_ifiq;
@@ -148,8 +148,8 @@ struct ena_queue {
 	struct if_rxring	 eq_rx_ring;
 	struct timeout		 eq_rx_refill;
 	unsigned int		 eq_rx_ring_size;
-	unsigned int		 eq_rx_prod;	/* next free_ids entry to post */
-	unsigned int		 eq_rx_cons;	/* next free_ids entry to return */
+	unsigned int		 eq_rx_prod;	/* next free id to post */
+	unsigned int		 eq_rx_cons;	/* next free id back */
 	struct mutex		 eq_rx_mtx;
 
 	/*
@@ -191,7 +191,7 @@ struct ena_softc {
 
 	pci_chipset_tag_t	 sc_pc;
 	pcitag_t		 sc_tag;
-	pcireg_t		 sc_pci_id;	/* what PCI_ID_REG read at attach */
+	pcireg_t		 sc_pci_id;	/* PCI_ID_REG at attach */
 
 	/* BAR0 register window, wrapped for the HAL. */
 	struct ena_bus		 sc_bus;
@@ -203,29 +203,29 @@ struct ena_softc {
 	struct ena_com_dev	*sc_ena_dev;
 
 	void			*sc_admin_ih;	/* vector 0 cookie */
-	unsigned int		 sc_admin_up;	/* admin interrupt may use rings */
+	unsigned int		 sc_admin_up;	/* admin intr may run */
 	int			 sc_admin_initialized;
 
 	struct intrmap		*sc_intrmap;
 	unsigned int		 sc_nqueues;
 	unsigned int		 sc_max_io_queues;	/* device limit */
-	int			 sc_rss_ready;		/* RSS host state allocated */
+	int			 sc_rss_ready;	/* RSS state allocated */
 	struct ena_queue	*sc_queues;	/* [sc_nqueues] */
 
 	unsigned int		 sc_tx_ring_size;
 	unsigned int		 sc_rx_ring_size;
-	unsigned int		 sc_tx_max_bufs; /* data buffers per TX packet */
+	unsigned int		 sc_tx_max_bufs; /* bufs per TX packet */
 	uint32_t		 sc_max_mtu;
 	uint32_t		 sc_tx_offload_cap;
-	uint8_t			 sc_dev_enaddr[ETHER_ADDR_LEN]; /* device's own */
+	uint8_t			 sc_dev_enaddr[ETHER_ADDR_LEN]; /* device's */
 
 	/* AENQ-driven liveness + link state. */
 	uint64_t		 sc_keep_alive_ts;	/* nsec uptime */
 	uint64_t		 sc_keep_alive_timeout;	/* nsec, 0 = disabled */
 	int			 sc_link_state;
 	int			 sc_link_pending;
-	int			 sc_recover;	/* recoveries failed since last up */
-	int			 sc_recover_error; /* what the last one returned */
+	int			 sc_recover;	/* failures since up */
+	int			 sc_recover_error; /* of the last one */
 	struct task		 sc_link_task;
 
 	struct timeout		 sc_tick;	/* 1Hz keep-alive watchdog */
@@ -234,8 +234,8 @@ struct ena_softc {
 
 	int			 sc_up;		/* IFF_RUNNING shadow */
 	int			 sc_detaching;	/* no bring-up or recovery */
-	int			 sc_dev_quiesced; /* device reset acked, no IO queues */
-	int			 sc_io_unacked;	/* a queue outlived its teardown */
+	int			 sc_dev_quiesced; /* reset acked */
+	int			 sc_io_unacked;	/* queue left live */
 
 	/* Serialises the per-queue kstat read callbacks. */
 	struct mutex		 sc_kstat_mtx;
