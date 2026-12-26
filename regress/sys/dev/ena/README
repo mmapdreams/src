@@ -85,6 +85,8 @@ The vector must be rearmed with the intervals negotiated with the device.
 A full ring the device has already completed must be reaped by the next
 start instead of stopping the queue, and a ring the interrupt empties
 while the queue is being stopped must not leave it stopped.
+Stopping the queue and restarting it must each have a memory barrier
+between their store and their look at what the other side stored.
 A packet must not take more data buffers than the device accepts, and
 the queue stops only when such a packet may no longer fit.
 A frame of the largest MTU the device advertises, VLAN tag included,
