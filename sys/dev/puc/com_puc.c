@@ -43,6 +43,7 @@
 #include <machine/intr.h>
 #include <machine/bus.h>
 
+#include <dev/pci/pcidevs.h>
 #include <dev/pci/pucvar.h>
 
 #include "com.h"
@@ -78,6 +79,7 @@ com_puc_attach(struct device *parent, struct device *self, void *aux)
 {
 	struct com_softc *sc = (void *)self;
 	struct puc_attach_args *pa = aux;
+	struct puc_softc *psc = pa->puc;
 	const char *intrstr;
 	int i;
 
@@ -110,13 +112,15 @@ com_puc_attach(struct device *parent, struct device *self, void *aux)
 		sc->sc_uarttype = COM_UART_XR17V35X;
 
 	/*
-	 * Claim the console when the machine has no other.  An EC2 arm64
-	 * instance reaches its console only through PCI, and cn_tab is set
-	 * either by a driver that found one or -- on this hardware -- by
-	 * pluart(4) from the SPCR table for a device that never attaches,
-	 * leaving cn_dev NODEV and init(8) with no /dev/console to open.
+	 * An Amazon EC2 arm64 instance reaches its console only through
+	 * this PCI device.  Claim the console for it when the console has
+	 * no device yet, or init(8) has no /dev/console to open.  No other
+	 * card may do this: on other machines cn_dev is still NODEV here
+	 * for a framebuffer or a 16550 that attaches later.
 	 */
-	if ((cn_tab == NULL || cn_tab->cn_dev == NODEV) &&
+	if (psc->sc_desc->rval[0] == PCI_VENDOR_AMAZON &&
+	    psc->sc_desc->rval[1] == PCI_PRODUCT_AMAZON_COM &&
+	    (cn_tab == NULL || cn_tab->cn_dev == NODEV) &&
 	    comconsattached == 0 && sc->sc_dev.dv_unit == 0 &&
 	    comcnattach(sc->sc_iot, sc->sc_iobase, B115200,
 	    sc->sc_frequency, TTYDEF_CFLAG) == 0)
