@@ -448,27 +448,29 @@ ena_attach(struct device *parent, struct device *self, void *aux)
 	if (ena_calc_io_queue_size(sc, &feat) != 0)
 		goto destroy_dev;
 
-	membar_producer();
-	atomic_store_int(&sc->sc_admin_up, 1);
-	if (ena_setup_interrupts(sc, pa) != 0) {
-		printf(": interrupt setup failed\n");
-		goto destroy_dev;
-	}
-
-	ena_com_admin_aenq_enable(ena_dev);
-
-	timeout_set(&sc->sc_tick, ena_tick, sc);
 	/*
+	 * The admin interrupt queues the link task as soon as it is enabled,
+	 * so everything it can reach is set up first.
+	 *
 	 * Recovery takes the net lock itself and touches nothing that needs
-	 * the kernel lock; ena_init() already runs without it from the MPSAFE
-	 * ioctl path.  Holding it across a recovery that sleeps on the device
-	 * would stall every kernel-locked thread for the duration.
+	 * the kernel lock.  Holding it across a recovery that sleeps on the
+	 * device would stall every kernel-locked thread for the duration.
 	 */
+	timeout_set(&sc->sc_tick, ena_tick, sc);
+	task_set(&sc->sc_link_task, ena_link_task, sc);
 	sc->sc_reset_tq = taskq_create(ENA_DEVNAME(sc), 1, IPL_NET,
 	    TASKQ_MPSAFE);
 	if (sc->sc_reset_tq != NULL)
 		task_set(&sc->sc_reset_task, ena_reset_task, sc);
-	task_set(&sc->sc_link_task, ena_link_task, sc);
+
+	membar_producer();
+	atomic_store_int(&sc->sc_admin_up, 1);
+	if (ena_setup_interrupts(sc, pa) != 0) {
+		printf(": interrupt setup failed\n");
+		goto destroy_tq;
+	}
+
+	ena_com_admin_aenq_enable(ena_dev);
 
 	ena_setup_ifp(sc, feat.dev_attr.mac_addr);
 
@@ -492,6 +494,12 @@ ena_attach(struct device *parent, struct device *self, void *aux)
 	    ether_sprintf(sc->sc_arpcom.ac_enaddr));
 	return;
 
+destroy_tq:
+	atomic_store_int(&sc->sc_admin_up, 0);
+	if (sc->sc_reset_tq != NULL) {
+		taskq_destroy(sc->sc_reset_tq);
+		sc->sc_reset_tq = NULL;
+	}
 destroy_dev:
 	ena_com_delete_host_info(ena_dev);
 	ena_com_admin_destroy(ena_dev);
