@@ -67,6 +67,8 @@
 #define ENA_PKT_MAX_BUFS	19
 #define ENA_TX_CLEANUP_BUDGET	128
 #define ENA_RX_CLEANUP_BUDGET	256
+/* Budgeted passes per interrupt; together they cover a whole ring. */
+#define ENA_CLEANUP_PASSES	(ENA_DEFAULT_TX_DESC / ENA_TX_CLEANUP_BUDGET)
 
 /*
  * IO-progress watchdog: consecutive 1Hz ena_tick() passes a TX ring may

@@ -74,6 +74,8 @@ that are only lengths.
 A completion naming no packet in flight (repeated, for a slot never
 used, out of range or corrupted) must not be reaped: it is counted, one
 reset is requested and the ring accounting stays intact.
+One interrupt must leave nothing in either completion queue, within a
+bounded number of passes.
 
 	sh regress/sys/dev/ena/tx.sh sys/dev/pci/if_ena.c
 
