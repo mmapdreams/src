@@ -86,6 +86,6 @@ NOPROG=yes
 .endif
 
 DTC=	dtc
-DTCOPTS= -p 16384 -H epapr
+DTCOPTS= -p 65536 -H epapr
 update-blob:
 	${DTC} ${DTCOPTS} -O asm -o ${.CURDIR}/dt_blob.S ${.CURDIR}/acpi.dts

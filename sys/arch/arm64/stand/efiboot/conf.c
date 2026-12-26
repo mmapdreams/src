@@ -47,7 +47,7 @@
 #include "efipxe.h"
 #include "softraid_arm64.h"
 
-const char version[] = "1.27";
+const char version[] = "1.28";
 int	debug = 0;
 
 struct fs_ops file_system[] = {
