@@ -1208,6 +1208,9 @@ ena_setup_ifp(struct ena_softc *sc, uint8_t *mac)
 
 	if_attach(ifp);
 	ether_ifattach(ifp);
+	/* ether_ifattach() sets ETHERMTU whatever the device can take. */
+	if (ifp->if_mtu > ifp->if_hardmtu)
+		ifp->if_mtu = ifp->if_hardmtu;
 
 	if_attach_iqueues(ifp, sc->sc_nqueues);
 	if_attach_queues(ifp, sc->sc_nqueues);
@@ -1246,18 +1249,25 @@ ena_ioctl(struct ifnet *ifp, u_long cmd, caddr_t data)
 		}
 		break;
 	case SIOCSIFMTU:
-		if (ifr->ifr_mtu < ENA_MIN_MTU || ifr->ifr_mtu > ifp->if_hardmtu)
+		if (ifr->ifr_mtu < ENA_MIN_MTU ||
+		    ifr->ifr_mtu > ifp->if_hardmtu)
 			error = EINVAL;
 		else if (ifp->if_mtu != ifr->ifr_mtu) {
-			int omtu = ifp->if_mtu;
-
-			ifp->if_mtu = ifr->ifr_mtu;
-			/* Reprogram the device MTU via ena_init() when running. */
+			/*
+			 * No queue depends on the MTU, so a running interface
+			 * only has to tell the device, and keeps its MTU if
+			 * the device refuses.  A stopped one is told by
+			 * ena_init() when it comes up.
+			 */
 			if (ISSET(ifp->if_flags, IFF_RUNNING)) {
-				error = ena_init(sc);
-				if (error != 0)
-					ifp->if_mtu = omtu;
+				error = ena_com_set_dev_mtu(sc->sc_ena_dev,
+				    ifr->ifr_mtu);
+				/* -1 would restart the ioctl as ERESTART. */
+				if (error == ENA_COM_TRY_AGAIN)
+					error = EBUSY;
 			}
+			if (error == 0)
+				ifp->if_mtu = ifr->ifr_mtu;
 		}
 		break;
 	case SIOCGIFMEDIA:
