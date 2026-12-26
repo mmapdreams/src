@@ -173,6 +173,7 @@ int	ena_reset_device(struct ena_softc *);
 int	ena_hw_reset(struct ena_softc *, enum ena_regs_reset_reason_types);
 int	ena_dev_present(struct ena_softc *);
 int	ena_setup_interrupts(struct ena_softc *, struct pci_attach_args *);
+void	ena_free_queues(struct ena_softc *, int);
 void	ena_setup_ifp(struct ena_softc *, uint8_t *);
 unsigned int ena_calc_max_io_queues(struct ena_softc *,
 	    struct ena_com_dev_get_features_ctx *);
@@ -822,6 +823,7 @@ ena_setup_interrupts(struct ena_softc *sc, struct pci_attach_args *pa)
 	struct ena_com_dev *ena_dev = sc->sc_ena_dev;
 	pci_intr_handle_t ih;
 	const char *intrstr;
+	unsigned int maxq;
 	int msix, nvec, i;
 
 	msix = pci_intr_msix_count(pa);
@@ -851,8 +853,10 @@ ena_setup_interrupts(struct ena_softc *sc, struct pci_attach_args *pa)
 	 * the indirection table and queue creation stay within range.
 	 */
 	nvec = msix - 1;
-	sc->sc_intrmap = intrmap_create(&sc->sc_dev, nvec,
-	    sc->sc_max_io_queues, INTRMAP_POWEROF2);
+	maxq = sc->sc_max_io_queues;
+again:
+	sc->sc_intrmap = intrmap_create(&sc->sc_dev, nvec, maxq,
+	    INTRMAP_POWEROF2);
 	sc->sc_nqueues = intrmap_count(sc->sc_intrmap);
 
 	sc->sc_queues = mallocarray(sc->sc_nqueues, sizeof(*sc->sc_queues),
@@ -881,6 +885,15 @@ ena_setup_interrupts(struct ena_softc *sc, struct pci_attach_args *pa)
 		    IPL_NET | IPL_MPSAFE, intrmap_cpu(sc->sc_intrmap, i),
 		    ena_intr_queue, eq, eq->eq_intrname);
 		if (eq->eq_ih == NULL) {
+			/*
+			 * The interrupt controller may give one device
+			 * fewer vectors than the device has queues.
+			 */
+			if (sc->sc_nqueues > 1) {
+				maxq = sc->sc_nqueues / 2;
+				ena_free_queues(sc, i);
+				goto again;
+			}
 			printf(": can't establish queue interrupt %d\n", vec);
 			goto fail;
 		}
@@ -892,19 +905,29 @@ ena_setup_interrupts(struct ena_softc *sc, struct pci_attach_args *pa)
 	return (0);
 
 fail:
-	while (i-- > 0) {
-		pci_intr_disestablish(sc->sc_pc, sc->sc_queues[i].eq_ih);
-		timeout_del(&sc->sc_queues[i].eq_rx_refill);
-	}
+	ena_free_queues(sc, i);
 	pci_intr_disestablish(sc->sc_pc, sc->sc_admin_ih);
 	sc->sc_admin_ih = NULL;
+	return (1);
+}
+
+/*
+ * Undo ena_setup_interrupts for the queues: the interrupts of the first n,
+ * the queue array and the map.
+ */
+void
+ena_free_queues(struct ena_softc *sc, int n)
+{
+	while (n-- > 0) {
+		pci_intr_disestablish(sc->sc_pc, sc->sc_queues[n].eq_ih);
+		timeout_del(&sc->sc_queues[n].eq_rx_refill);
+	}
 	free(sc->sc_queues, M_DEVBUF,
 	    sc->sc_nqueues * sizeof(*sc->sc_queues));
 	sc->sc_queues = NULL;
 	intrmap_destroy(sc->sc_intrmap);
 	sc->sc_intrmap = NULL;
 	sc->sc_nqueues = 0;
-	return (1);
 }
 
 /*
