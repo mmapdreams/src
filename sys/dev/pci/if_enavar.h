@@ -60,7 +60,6 @@
 /* Ring sizing.  Powers of two; the device requires po2 queue depth. */
 #define ENA_DEFAULT_TX_DESC	1024
 #define ENA_DEFAULT_RX_DESC	1024
-#define ENA_RX_RING_LWM		64	/* seed a usable RX buffer pool */
 #define ENA_MIN_RING_SIZE	256
 
 /* Up to this many segments per packet that the device accepts. */
