@@ -953,20 +953,25 @@ ena_calc_max_io_queues(struct ena_softc *sc,
     struct ena_com_dev_get_features_ctx *feat)
 {
 	struct ena_com_dev *ena_dev = sc->sc_ena_dev;
-	unsigned int io_sq, io_cq, n;
+	unsigned int tx_sq, rx_sq, io_cq, n;
 
 	if (ena_dev->supported_features & BIT(ENA_ADMIN_MAX_QUEUES_EXT)) {
 		struct ena_admin_queue_ext_feature_fields *ext =
 		    &feat->max_queue_ext.max_queue_ext;
 
-		io_sq = MIN(ext->max_tx_sq_num, ext->max_rx_sq_num);
+		tx_sq = ext->max_tx_sq_num;
+		rx_sq = ext->max_rx_sq_num;
 		io_cq = MIN(ext->max_tx_cq_num, ext->max_rx_cq_num);
 	} else {
-		io_sq = feat->max_queues.max_sq_num;
+		tx_sq = rx_sq = feat->max_queues.max_sq_num;
 		io_cq = feat->max_queues.max_cq_num;
 	}
 
-	n = MIN(io_sq, io_cq);
+	/* With LLQ placement the TX queues come out of the LLQ pool. */
+	if (ena_dev->tx_mem_queue_type == ENA_ADMIN_PLACEMENT_POLICY_DEV)
+		tx_sq = feat->llq.max_llq_num;
+
+	n = MIN(MIN(tx_sq, rx_sq), io_cq);
 	n = MIN(n, ENA_MAX_NUM_IO_QUEUES);
 	if (n == 0)
 		n = 1;
@@ -986,19 +991,25 @@ ena_calc_io_queue_size(struct ena_softc *sc,
     struct ena_com_dev_get_features_ctx *feat)
 {
 	struct ena_com_dev *ena_dev = sc->sc_ena_dev;
-	unsigned int tx_max, rx_max;
+	unsigned int tx_sq, tx_cq, tx_max, rx_max;
 
 	if (ena_dev->supported_features & BIT(ENA_ADMIN_MAX_QUEUES_EXT)) {
 		struct ena_admin_queue_ext_feature_fields *ext =
 		    &feat->max_queue_ext.max_queue_ext;
 
-		tx_max = MIN(ext->max_tx_sq_depth, ext->max_tx_cq_depth);
+		tx_sq = ext->max_tx_sq_depth;
+		tx_cq = ext->max_tx_cq_depth;
 		rx_max = MIN(ext->max_rx_sq_depth, ext->max_rx_cq_depth);
 	} else {
-		tx_max = MIN(feat->max_queues.max_sq_depth,
-		    feat->max_queues.max_cq_depth);
-		rx_max = tx_max;
+		tx_sq = feat->max_queues.max_sq_depth;
+		tx_cq = feat->max_queues.max_cq_depth;
+		rx_max = MIN(tx_sq, tx_cq);
 	}
+
+	/* An LLQ has its own depth limit in place of the host SQ's. */
+	if (ena_dev->tx_mem_queue_type == ENA_ADMIN_PLACEMENT_POLICY_DEV)
+		tx_sq = feat->llq.max_llq_depth;
+	tx_max = MIN(tx_sq, tx_cq);
 
 	if (tx_max == 0 || rx_max == 0) {
 		printf(": device advertises no ring depth\n");
