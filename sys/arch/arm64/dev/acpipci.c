@@ -545,6 +545,10 @@ acpipci_intr_map(struct pci_attach_args *pa, pci_intr_handle_t *ihp)
 	uint64_t addr, pin, source, index;
 	int i;
 
+	/* A device without an interrupt pin has no INTx to map. */
+	if (pa->pa_rawintrpin == 0)
+		return -1;
+
 	/*
 	 * If we're behind a bridge, we need to look for a _PRT for
 	 * it.  If we don't find a _PRT, we need to swizzle.  If we're
