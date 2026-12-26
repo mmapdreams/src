@@ -368,14 +368,6 @@ nvme_attach(struct nvme_softc *sc)
 		goto disable;
 	}
 
-	/* We now know the real values of sc_mdts and sc_max_prpl. */
-	nvme_ccbs_free(sc, nccbs);
-	if (nvme_ccbs_alloc(sc, 64) != 0) {
-		printf("%s: unable to allocate ccbs\n", DEVNAME(sc));
-		goto free_admin_q;
-	}
-	nccbs = 64;
-
 	/*
 	 * Clamp the IO queue size to the controller's maximum (MQES).  The
 	 * AWS EBS NVMe controller exposed on EC2 "Nitro" instances reports an
@@ -386,16 +378,30 @@ nvme_attach(struct nvme_softc *sc)
 	ioq_entries = NVME_CAP_MQES(cap);
 	if (ioq_entries > 128)
 		ioq_entries = 128;
+	if (ioq_entries < 2)
+		ioq_entries = 2;	/* the smallest queue there is */
+
+	/* We now know the real values of sc_mdts and sc_max_prpl. */
+	nvme_ccbs_free(sc, nccbs);
 
 	/*
 	 * Never allow more commands in flight than the IO submission queue
 	 * has slots for (it is full at q_entries - 1).  Without this, a
 	 * controller advertising a small MQES (as AWS EBS does on EC2) would
 	 * let the SCSI layer overrun the ring and the device would complete
-	 * stale entries, faulting in sd_buf_done().
+	 * stale entries, faulting in sd_buf_done().  A command holds a ccb
+	 * until it completes, so bound the ccbs: openings are per namespace
+	 * and every namespace shares the queue.
 	 */
-	if (sc->sc_openings > ioq_entries - 1)
-		sc->sc_openings = ioq_entries - 1;
+	nccbs = ioq_entries - 1;
+	if (nccbs > 64)
+		nccbs = 64;
+	if (nvme_ccbs_alloc(sc, nccbs) != 0) {
+		printf("%s: unable to allocate ccbs\n", DEVNAME(sc));
+		goto free_admin_q;
+	}
+	if (sc->sc_openings > nccbs)
+		sc->sc_openings = nccbs;
 
 	sc->sc_q = nvme_q_alloc(sc, NVME_IO_Q, ioq_entries, sc->sc_dstrd);
 	if (sc->sc_q == NULL) {
