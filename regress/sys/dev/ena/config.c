@@ -32,6 +32,7 @@
 #define IFF_SIMPLEX 0x800
 #define IFF_MULTICAST 0x8000
 #define IFXF_MPSAFE 0x1
+#define IFXF_LRO 0x200
 #define IFCAP_CSUM_IPv4 0x1
 #define IFCAP_CSUM_TCPv4 0x2
 #define IFCAP_CSUM_UDPv4 0x4
@@ -541,6 +542,19 @@ bringup_case(void)
 	    "9001,1\n", error, ifp->if_mtu, hw.mtu, hw.creates);
 }
 
+/* Received TCP segments are coalesced unless the operator turns it off. */
+static void
+lro_case(void)
+{
+	attach(9001);
+	layout = "lro";
+	verdict("offered and on at attach",
+	    !ISSET(ifp->if_capabilities, IFCAP_LRO) ||
+	    !ISSET(ifp->if_xflags, IFXF_LRO));
+	printf(" capabilities=0x%x xflags=0x%x\n", ifp->if_capabilities,
+	    ifp->if_xflags);
+}
+
 static void
 mtu_cases(void)
 {
@@ -574,6 +588,7 @@ main(void)
 	silent_cases(true);
 	silent_cases(false);
 	mtu_cases();
+	lro_case();
 	printf("failed=%d cases=%d\n", failed, cases);
 	return failed != 0;
 }
