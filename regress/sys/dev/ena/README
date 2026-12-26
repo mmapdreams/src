@@ -78,6 +78,8 @@ One interrupt must leave nothing in either completion queue, within a
 bounded number of passes.
 A packet must not take more data buffers than the device accepts, and
 the queue stops only when such a packet may no longer fit.
+A frame of the largest MTU the device advertises, VLAN tag included,
+must be sent.
 
 	sh regress/sys/dev/ena/tx.sh sys/dev/pci/if_ena.c
 

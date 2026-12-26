@@ -1662,6 +1662,7 @@ ena_destroy_io_queues(struct ena_softc *sc)
 int
 ena_queue_alloc(struct ena_softc *sc, struct ena_queue *eq)
 {
+	bus_size_t txlen;
 	unsigned int i;
 
 	eq->eq_tx_buf = mallocarray(eq->eq_tx_ring_size,
@@ -1673,10 +1674,14 @@ ena_queue_alloc(struct ena_softc *sc, struct ena_queue *eq)
 	eq->eq_rx_free_ids = mallocarray(eq->eq_rx_ring_size,
 	    sizeof(uint16_t), M_DEVBUF, M_WAITOK | M_ZERO);
 
+	/* The longest frame the interface can be configured to send. */
+	txlen = MAX(ENA_MAX_FRAME_LEN, (bus_size_t)sc->sc_max_mtu +
+	    ETHER_HDR_LEN + ETHER_VLAN_ENCAP_LEN);
+
 	for (i = 0; i < eq->eq_tx_ring_size; i++) {
 		eq->eq_tx_free_ids[i] = i;
-		if (bus_dmamap_create(sc->sc_dmat, ENA_MAX_FRAME_LEN,
-		    sc->sc_tx_max_bufs, ENA_MAX_FRAME_LEN, 0,
+		if (bus_dmamap_create(sc->sc_dmat, txlen,
+		    sc->sc_tx_max_bufs, txlen, 0,
 		    BUS_DMA_WAITOK | BUS_DMA_64BIT,
 		    &eq->eq_tx_buf[i].etx_map) != 0)
 			goto fail;
