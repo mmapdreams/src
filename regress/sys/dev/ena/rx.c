@@ -473,6 +473,20 @@ test_error_quiet(void)
 	return verdict("error with the reset already requested");
 }
 
+static int
+test_length(const char *name, unsigned int len, int second)
+{
+	unsigned int id = second ? 2 : 1;
+
+	setup(0);
+	rx_frame(0, 1, 0, 60);
+	rx_frame(1, id, 0, second ? 3000 : 60)->bufs[id - 1].len = len;
+	ena_rxeof(&eq);
+	check_fault(id);
+	CHECK(slot_posted(id));
+	return verdict(name);
+}
+
 int
 main(void)
 {
@@ -484,6 +498,9 @@ main(void)
 	failed += test_error("ena_com_rx_pkt fails with EIO", EIO, 0);
 	failed += test_error("ena_com_rx_pkt fails with LRO on", EIO, 1);
 	failed += test_error_quiet();
+	failed += test_length("length one above the cluster", MCLBYTES + 1, 0);
+	failed += test_length("length 65535", 65535, 0);
+	failed += test_length("second buffer too long", MCLBYTES + 1, 1);
 	printf("failed=%d\n", failed);
 	return failed != 0;
 }

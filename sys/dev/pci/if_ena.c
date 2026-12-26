@@ -1953,6 +1953,12 @@ ena_rxeof(struct ena_queue *eq)
 				val = req_id;
 				goto fault;
 			}
+			/* More than the cluster that was posted can hold. */
+			if (ena_bufs[i].len > MCLBYTES) {
+				why = "completion with bad length";
+				val = ena_bufs[i].len;
+				goto fault;
+			}
 			rb->erx_mbuf = NULL;
 
 			bus_dmamap_sync(sc->sc_dmat, rb->erx_map, 0,
