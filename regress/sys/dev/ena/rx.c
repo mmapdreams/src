@@ -512,6 +512,64 @@ test_offset_overrun(const char *name, unsigned int off, unsigned int len)
 	return verdict(name);
 }
 
+/*
+ * Every combination of the completion's protocol and checksum bits, with
+ * LRO off and on.  The L4 result counts only for an unfragmented TCP or
+ * UDP packet the device says it checked, and only for that protocol.
+ */
+static int
+test_csum(void)
+{
+	static const enum ena_eth_io_l3_proto_index l3s[] = {
+		ENA_ETH_IO_L3_PROTO_UNKNOWN, ENA_ETH_IO_L3_PROTO_IPV4,
+		ENA_ETH_IO_L3_PROTO_IPV6
+	};
+	static const enum ena_eth_io_l4_proto_index l4s[] = {
+		ENA_ETH_IO_L4_PROTO_UNKNOWN, ENA_ETH_IO_L4_PROTO_TCP,
+		ENA_ETH_IO_L4_PROTO_UDP
+	};
+	unsigned int n, a, b, lro, want, got, want_lro, wrong = 0;
+	struct ena_com_rx_ctx *c;
+
+	for (n = 0; n < 288; n++) {
+		a = n / 96;
+		b = n / 32 % 3;
+		lro = (n & 16) != 0;
+		setup(lro);
+		c = &rx_frame(0, 1, 0, 60)->ctx;
+		c->l3_proto = l3s[a];
+		c->l4_proto = l4s[b];
+		c->frag = n & 1;
+		c->l3_csum_err = n & 2;
+		c->l4_csum_err = n & 4;
+		c->l4_csum_checked = (n & 8) != 0;
+
+		want = 0;
+		if (a == 1 && !c->l3_csum_err)
+			want |= M_IPV4_CSUM_IN_OK;
+		if (c->l4_csum_checked && !c->l4_csum_err && !c->frag)
+			want |= b == 1 ? M_TCP_CSUM_IN_OK :
+			    b == 2 ? M_UDP_CSUM_IN_OK : 0;
+		want_lro = lro && b == 1 && !c->frag;
+
+		ena_rxeof(&eq);
+		got = stack.ml_len == 1 ?
+		    stack.ml_head->m_pkthdr.csum_flags : 0xffff;
+		if (got == want && lro_calls == want_lro)
+			continue;
+		if (wrong++ < 4)
+			printf("  l3=%d l4=%d frag=%d l3_err=%d l4_err=%d "
+			    "checked=%d lro=%u: flags 0x%x, expected 0x%x\n",
+			    l3s[a], l4s[b], c->frag, c->l3_csum_err,
+			    c->l4_csum_err, c->l4_csum_checked, lro, got,
+			    want);
+	}
+	if (wrong > 0)
+		printf("  %u of 288 completions wrong\n", wrong);
+	CHECK(wrong == 0);
+	return verdict("checksum flags by protocol, fragment and result");
+}
+
 int
 main(void)
 {
@@ -535,6 +593,7 @@ main(void)
 	    MCLBYTES);
 	failed += test_offset_overrun("offset 255 one byte too far", 255,
 	    MCLBYTES - 254);
+	failed += test_csum();
 	printf("failed=%d\n", failed);
 	return failed != 0;
 }

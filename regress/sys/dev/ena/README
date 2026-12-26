@@ -94,7 +94,10 @@ frames the device stores at an offset into their first buffer, and that
 an error from ena_com_rx_pkt(), a buffer length above the cluster size or
 an offset that does not fit faults the ring: nothing reaped on that pass
 is passed up, it is parked for the reset, and the reset is requested
-once.
+once.  It also runs every combination of the completion's protocol,
+fragment and checksum bits and checks that a good TCP or UDP checksum is
+claimed only for an unfragmented packet of that protocol the device
+checked, and that only unfragmented TCP is offered to LRO.
 
 	sh regress/sys/dev/ena/rx.sh sys/dev/pci/if_ena.c
 
