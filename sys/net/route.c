@@ -364,11 +364,27 @@ rt_clone(struct rtentry **rtp, const struct sockaddr *dst,
     unsigned int rtableid)
 {
 	struct rt_addrinfo	 info;
-	struct rtentry		*rt = *rtp;
+	struct rtentry		*rt = *rtp, *crt;
 	int			 error = 0;
 
 	memset(&info, 0, sizeof(info));
 	info.rti_info[RTAX_DST] = dst;
+
+	KERNEL_LOCK();
+	/*
+	 * Another CPU may have cloned this route since the caller looked
+	 * it up.  Use that clone.  Resolving again would replace it, and
+	 * the packets it holds for address resolution would be dropped.
+	 */
+	crt = rtable_match(rtableid, dst, NULL);
+	if (crt != NULL && ISSET(crt->rt_flags, RTF_CLONED) &&
+	    crt->rt_parent == rt) {
+		KERNEL_UNLOCK();
+		rtfree(rt);
+		*rtp = crt;
+		return (0);
+	}
+	rtfree(crt);
 
 	/*
 	 * The priority of cloned route should be different
@@ -377,7 +393,6 @@ rt_clone(struct rtentry **rtp, const struct sockaddr *dst,
 	 * It should also be higher to let the ARP layer find
 	 * cloned routes instead of the cloning one.
 	 */
-	KERNEL_LOCK();
 	error = rtrequest(RTM_RESOLVE, &info, rt->rt_priority - 1, &rt,
 	    rtableid);
 	KERNEL_UNLOCK();
