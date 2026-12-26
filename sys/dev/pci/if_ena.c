@@ -211,6 +211,7 @@ int	ena_intr_admin(void *);
 void	ena_tick(void *);
 void	ena_reset_task(void *);
 void	ena_link_task(void *);
+void	ena_link_update(struct ena_softc *);
 
 /* dmamem helper for glue-owned rings */
 int	ena_dmamem_alloc(struct ena_softc *, struct ena_dmamem *,
@@ -1261,19 +1262,32 @@ ena_media_status(struct ifnet *ifp, struct ifmediareq *ifmr)
 		ifmr->ifm_status |= IFM_ACTIVE;
 }
 
+/*
+ * Report the link the device last announced, or down for as long as the
+ * device has failed to recover: it passes nothing then, whatever it said.
+ */
 void
-ena_link_task(void *arg)
+ena_link_update(struct ena_softc *sc)
 {
-	struct ena_softc *sc = arg;
 	struct ifnet *ifp = &sc->sc_arpcom.ac_if;
-	int link = sc->sc_link_pending;
+	int link = sc->sc_recover ? LINK_STATE_DOWN : sc->sc_link_pending;
 
-	NET_LOCK();
+	NET_ASSERT_LOCKED();
+
 	sc->sc_link_state = link;
 	if (ifp->if_link_state != link) {
 		ifp->if_link_state = link;
 		if_link_state_change(ifp);
 	}
+}
+
+void
+ena_link_task(void *arg)
+{
+	struct ena_softc *sc = arg;
+
+	NET_LOCK();
+	ena_link_update(sc);
 	NET_UNLOCK();
 }
 
@@ -1363,6 +1377,12 @@ ena_init(struct ena_softc *sc)
 	for (i = 0; i < sc->sc_nqueues; i++) {
 		ifq_clr_oactive(ifp->if_ifqs[i]);
 		ifq_restart(ifp->if_ifqs[i]);
+	}
+
+	/* The device works again: report what it says about the link. */
+	if (sc->sc_recover) {
+		sc->sc_recover = 0;
+		ena_link_update(sc);
 	}
 
 	sc->sc_keep_alive_ts = getnsecuptime();
@@ -2400,8 +2420,8 @@ ena_reset_task(void *arg)
 		if (error == 0)
 			error = ena_init(sc);
 		if (error != 0) {
-			ifp->if_link_state = LINK_STATE_DOWN;
-			if_link_state_change(ifp);
+			sc->sc_recover = 1;
+			ena_link_update(sc);
 			printf("%s: device recovery failed: %d\n",
 			    ENA_DEVNAME(sc), error);
 		} else {

@@ -240,6 +240,7 @@ struct ena_softc {
 	uint64_t		 sc_keep_alive_timeout;	/* nsec, 0 = disabled */
 	int			 sc_link_state;
 	int			 sc_link_pending;
+	int			 sc_recover;	/* recoveries failed since last up */
 	struct task		 sc_link_task;
 
 	struct timeout		 sc_tick;	/* 1Hz keep-alive watchdog */
