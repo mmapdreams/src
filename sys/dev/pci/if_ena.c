@@ -59,8 +59,8 @@
  * through the Low Latency Queue in device memory where the device offers
  * one, otherwise through host memory.  RX checksum results from the device
  * are honoured, TX IPv4/TCP/UDP checksum offload is advertised when the
- * device reports the capability, and RX TCP segments can be coalesced in
- * software (LRO).  There is no TSO.
+ * device reports the capability, and RX TCP segments are coalesced in
+ * software (LRO) unless that is turned off.  There is no TSO.
  */
 
 #include "bpfilter.h"
@@ -1185,10 +1185,11 @@ ena_setup_ifp(struct ena_softc *sc, uint8_t *mac)
 	/*
 	 * Software LRO (RX TCP coalescing).  The host-side coalescer in
 	 * tcp_softlro_glue() does the work; ena_rxeof() feeds TCP segments
-	 * to it when the IFXF_LRO flag is set.  Advertise the capability
-	 * only; the flag is off by default and toggled via ifconfig tcplro.
+	 * to it when the IFXF_LRO flag is set.  On by default, as in the
+	 * other drivers that offer it; ifconfig -tcplro turns it off.
 	 */
 	ifp->if_capabilities |= IFCAP_LRO;
+	ifp->if_xflags |= IFXF_LRO;
 #endif
 
 	ifq_init_maxlen(&ifp->if_snd, sc->sc_tx_ring_size);

@@ -52,10 +52,12 @@ maximum the device reports.
 Where the device supports interrupt moderation, the interrupts of a
 queue are kept at least 20 microseconds apart for received packets and
 64 microseconds for transmit completions.
-Software coalescing of received TCP segments can be enabled with the
-.Cm tcplro
+Received TCP segments are coalesced in software before they are passed
+to the network stack; the
+.Cm -tcplro
 flag of
-.Xr ifconfig 8 .
+.Xr ifconfig 8
+turns that off.
 Per-queue counters are exported as
 .Xr kstat 1
 .Dq ena-txq

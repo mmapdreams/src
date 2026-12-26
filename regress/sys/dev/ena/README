@@ -61,7 +61,8 @@ The MTU cases check that the interface never attaches with an MTU above
 the device's maximum, that a change on a running interface is offered to
 the device first and fails with the old MTU kept when the device refuses
 it, that no change tears down or recreates the queues, and that an MTU
-set while down is programmed by the next bring-up.
+set while down is programmed by the next bring-up.  The interface
+must attach with TCP receive coalescing offered and turned on.
 
 	sh regress/sys/dev/ena/config.sh sys/dev/pci/if_ena.c
 
