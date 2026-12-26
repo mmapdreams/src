@@ -708,14 +708,16 @@ ena_config_host_info(struct ena_softc *sc)
 	/*
 	 * Where the device sits, and the optional datapath features it may
 	 * only enable once the driver has said it implements them.  Only claim
-	 * what this port actually does: the RX descriptor offset and a
-	 * configurable RSS hash key.  ena_com_allocate_host_info() has already
-	 * filled in ena_spec_version.
+	 * what this port actually does: the RX descriptor offset, the interrupt
+	 * intervals written when a vector is rearmed, and a configurable RSS
+	 * hash key.  ena_com_allocate_host_info() has already filled in
+	 * ena_spec_version.
 	 */
 	hi->bdf = (bus << ENA_ADMIN_HOST_INFO_BUS_SHIFT) |
 	    (dev << ENA_ADMIN_HOST_INFO_DEVICE_SHIFT) | func;
 	hi->driver_supported_features =
 	    ENA_ADMIN_HOST_INFO_RX_OFFSET_MASK |
+	    ENA_ADMIN_HOST_INFO_INTERRUPT_MODERATION_MASK |
 	    ENA_ADMIN_HOST_INFO_RSS_CONFIGURABLE_FUNCTION_KEY_MASK;
 
 	if (ena_com_set_host_attributes(ena_dev) != 0) {
@@ -790,6 +792,19 @@ ena_admin_init(struct ena_softc *sc, struct ena_com_dev_get_features_ctx *feat)
 	rc = ena_com_get_dev_attr_feat(ena_dev, feat);
 	if (rc != 0)
 		return (rc);
+
+	/*
+	 * The intervals ena_intr_queue() asks for, in the device's units.  A
+	 * device without the feature takes no interval.
+	 */
+	sc->sc_rx_intr_delay = sc->sc_tx_intr_delay = 0;
+	if (ena_com_init_interrupt_moderation(ena_dev) == 0 &&
+	    ena_com_interrupt_moderation_supported(ena_dev)) {
+		sc->sc_rx_intr_delay = ENA_RX_INTR_USECS /
+		    ena_dev->intr_delay_resolution;
+		sc->sc_tx_intr_delay = ENA_TX_INTR_USECS /
+		    ena_dev->intr_delay_resolution;
+	}
 
 	aenq_groups = BIT(ENA_ADMIN_LINK_CHANGE) | BIT(ENA_ADMIN_KEEP_ALIVE) |
 	    BIT(ENA_ADMIN_FATAL_ERROR) | BIT(ENA_ADMIN_WARNING);
@@ -2429,8 +2444,12 @@ ena_intr_queue(void *arg)
 	 * from its cleanup pass.  Left masked, the device writes no TX
 	 * completion at all -- ena_com_tx_comp_req_id_get() then reports
 	 * ENA_COM_TRY_AGAIN forever and nothing is transmitted.
+	 *
+	 * The intervals keep the device from raising the vector again at
+	 * once; work that arrives meanwhile is reaped in one pass.
 	 */
-	ena_com_update_intr_reg(&intr_reg, 64, 64, true, false);
+	ena_com_update_intr_reg(&intr_reg, sc->sc_rx_intr_delay,
+	    sc->sc_tx_intr_delay, true, false);
 	ena_com_unmask_intr(eq->eq_tx_cq, &intr_reg);
 
 	return (work != 0);

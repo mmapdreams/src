@@ -26,7 +26,9 @@ against a model with configurable device features and a fake clock.  It
 checks keep-alive negotiation, default and device-supplied deadlines,
 deadline boundaries, disabled keep-alive monitoring, and renegotiation
 after reset.  The TX-progress watchdog must still detect stalled queues
-when keep-alive monitoring is disabled.
+when keep-alive monitoring is disabled.  The intervals between a queue's
+interrupts must be counted in the unit the device reports, and be none
+for a device without interrupt moderation.
 
 	sh regress/sys/dev/ena/watchdog.sh sys/dev/pci/if_ena.c
 
@@ -78,6 +80,7 @@ used, out of range or corrupted) must not be reaped: it is counted, one
 reset is requested and the ring accounting stays intact.
 One interrupt must leave nothing in either completion queue, within a
 bounded number of passes.
+The vector must be rearmed with the intervals negotiated with the device.
 A packet must not take more data buffers than the device accepts, and
 the queue stops only when such a packet may no longer fit.
 A frame of the largest MTU the device advertises, VLAN tag included,
