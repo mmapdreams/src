@@ -2080,7 +2080,7 @@ agintc_intr_establish_msi(void *self, uint64_t *addr, uint64_t *data,
 			free(agintc_sc->sc_lpi[i], M_DEVBUF,
 			    sizeof(struct agintc_lpi_info));
 			agintc_sc->sc_lpi[i] = NULL;
-			return NULL;
+			break;
 		}
 
 		memset(&cmd, 0, sizeof(cmd));
@@ -2102,6 +2102,7 @@ agintc_intr_establish_msi(void *self, uint64_t *addr, uint64_t *data,
 		return &agintc_sc->sc_lpi[i];
 	}
 
+	clrbit(md->md_events, eventid);
 	return NULL;
 }
 
