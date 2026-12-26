@@ -1,6 +1,6 @@
 # $OpenBSD$
 
-REGRESS_TARGETS= reset watchdog poll config tx
+REGRESS_TARGETS= reset watchdog poll config tx rx
 
 reset:
 	sh ${.CURDIR}/reset.sh ${.CURDIR}/../../../../sys/dev/pci/if_ena.c
@@ -16,5 +16,8 @@ config:
 
 tx:
 	sh ${.CURDIR}/tx.sh ${.CURDIR}/../../../../sys/dev/pci/if_ena.c
+
+rx:
+	sh ${.CURDIR}/rx.sh ${.CURDIR}/../../../../sys/dev/pci/if_ena.c
 
 .include <bsd.regress.mk>

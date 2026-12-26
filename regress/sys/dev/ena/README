@@ -85,3 +85,16 @@ must be sent.
 
 The model has host placement only (no LLQ push); it does not parse
 descriptors and raises no interrupts of its own.
+ENA RX completion regression
+
+rx.sh compiles ena_rxeof() from the driver against a model whose
+ena_com_rx_pkt() returns scripted completions for a small ring of posted
+clusters.  It checks that good frames reach the stack intact, and that an
+error from ena_com_rx_pkt() faults the ring: nothing reaped on that pass
+is passed up, it is parked for the reset, and the reset is requested
+once.
+
+	sh regress/sys/dev/ena/rx.sh sys/dev/pci/if_ena.c
+
+The model replaces the HAL's completion parsing; it has no DMA and no
+refill path.

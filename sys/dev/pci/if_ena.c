@@ -1902,7 +1902,8 @@ ena_rxeof(struct ena_queue *eq)
 	struct ena_com_rx_ctx rx_ctx;
 	struct ena_com_rx_buf_info ena_bufs[ENA_PKT_MAX_BUFS];
 	struct mbuf *m, *mh, *mt;
-	unsigned int done = 0;
+	const char *why;
+	unsigned int done = 0, val;
 	int rc, budget = ENA_RX_CLEANUP_BUDGET;
 
 	/* Faulted: the reset task owns this ring now. */
@@ -1919,16 +1920,21 @@ ena_rxeof(struct ena_queue *eq)
 		memset(&rx_ctx, 0, sizeof(rx_ctx));
 		rx_ctx.ena_bufs = ena_bufs;
 		rx_ctx.max_bufs = ENA_PKT_MAX_BUFS;
+		mh = mt = NULL;
 
+		/*
+		 * On error the HAL has already consumed the completions it
+		 * rejected, so their slots can never be reaped or reposted.
+		 */
 		rc = ena_com_rx_pkt(eq->eq_rx_cq, eq->eq_rx_sq, &rx_ctx);
 		if (rc != 0) {
-			eq->eq_kst_rx_errors++;
-			break;
+			why = "completion error";
+			val = rc;
+			goto fault;
 		}
 		if (rx_ctx.descs == 0)
 			break;
 
-		mh = mt = NULL;
 		for (i = 0; i < rx_ctx.descs; i++) {
 			struct ena_rx_buf *rb;
 
@@ -1941,39 +1947,11 @@ ena_rxeof(struct ena_queue *eq)
 			 * ena_com_rx_pkt() bounds req_id by the CQ depth, so
 			 * the index is in range: this is a stale or duplicated
 			 * completion, and reaping it would dereference NULL.
-			 * The ring's slot accounting is no longer trustworthy,
-			 * so reset, which is how every other unrecoverable
-			 * device fault here is handled.  Printed once per
-			 * reset, not per completion, because this runs in the
-			 * RX interrupt path.
-			 *
-			 * Nothing reaped on this pass can be trusted either:
-			 * the device may still write into a cluster whose
-			 * completion it reported, so park it all on
-			 * eq_rx_held, stop reaping and refilling this ring,
-			 * and leave the rest of the clusters posted until
-			 * the reset is acknowledged (ena_queue_free).
 			 */
 			if (m == NULL) {
-				eq->eq_kst_rx_errors++;
-				if (sc->sc_reset_tq != NULL &&
-				    task_add(sc->sc_reset_tq,
-				    &sc->sc_reset_task)) {
-					printf("%s: RX queue %u completion "
-					    "for empty slot %u, resetting\n",
-					    ENA_DEVNAME(sc), eq->eq_idx,
-					    req_id);
-				}
-				mtx_enter(&eq->eq_rx_mtx);
-				eq->eq_rx_fault = 1;
-				if (mh != NULL)
-					ml_enqueue(&eq->eq_rx_held, mh);
-#ifndef SMALL_KERNEL
-				ml_enlist(&eq->eq_rx_held, &mltcp);
-#endif
-				ml_enlist(&eq->eq_rx_held, &ml);
-				mtx_leave(&eq->eq_rx_mtx);
-				return (done);
+				why = "completion for empty slot";
+				val = req_id;
+				goto fault;
 			}
 			rb->erx_mbuf = NULL;
 
@@ -2038,6 +2016,38 @@ ena_rxeof(struct ena_queue *eq)
 	mtx_enter(&eq->eq_rx_mtx);
 	if_rxr_put(&eq->eq_rx_ring, done);
 	ena_rx_fill(eq);
+	mtx_leave(&eq->eq_rx_mtx);
+
+	return (done);
+
+fault:
+	/*
+	 * The device broke the completion contract, so the ring's slot
+	 * accounting is no longer trustworthy: reset, which is how every
+	 * other unrecoverable device fault here is handled.  Printed once
+	 * per reset, not per completion, because this runs in the RX
+	 * interrupt path.
+	 *
+	 * Nothing reaped on this pass can be trusted either: the device may
+	 * still write into a cluster whose completion it reported, so park
+	 * it all on eq_rx_held, stop reaping and refilling this ring, and
+	 * leave the rest of the clusters posted until the reset is
+	 * acknowledged (ena_queue_free).
+	 */
+	eq->eq_kst_rx_errors++;
+	if (sc->sc_reset_tq != NULL &&
+	    task_add(sc->sc_reset_tq, &sc->sc_reset_task)) {
+		printf("%s: RX queue %u %s %u, resetting\n", ENA_DEVNAME(sc),
+		    eq->eq_idx, why, val);
+	}
+	mtx_enter(&eq->eq_rx_mtx);
+	eq->eq_rx_fault = 1;
+	if (mh != NULL)
+		ml_enqueue(&eq->eq_rx_held, mh);
+#ifndef SMALL_KERNEL
+	ml_enlist(&eq->eq_rx_held, &mltcp);
+#endif
+	ml_enlist(&eq->eq_rx_held, &ml);
 	mtx_leave(&eq->eq_rx_mtx);
 
 	return (done);
