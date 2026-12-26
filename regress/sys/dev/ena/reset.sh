@@ -17,6 +17,9 @@ awk '
 /^ena_link_update\(struct ena_softc \*sc\)/ { print "void"; copy = 1 }
 /^ena_link_task\(void \*arg\)/ { print "void"; copy = 1 }
 /^ena_media_status\(struct ifnet \*ifp,/ { print "void"; copy = 1 }
+/^ena_recover_later\(struct ena_softc \*sc, int error\)/ { print "void"; copy = 1 }
+/^ena_tick\(void \*arg\)/ { print "void"; copy = 1 }
+/^ena_ioctl\(struct ifnet \*ifp,/ { print "int"; copy = 1 }
 copy { print }
 copy && /^}/ { copy = 0 }
 ' "$src" > "$work/driver.c"
