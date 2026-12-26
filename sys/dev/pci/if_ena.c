@@ -1676,7 +1676,7 @@ ena_queue_alloc(struct ena_softc *sc, struct ena_queue *eq)
 	for (i = 0; i < eq->eq_tx_ring_size; i++) {
 		eq->eq_tx_free_ids[i] = i;
 		if (bus_dmamap_create(sc->sc_dmat, ENA_MAX_FRAME_LEN,
-		    ENA_PKT_MAX_BUFS, ENA_MAX_FRAME_LEN, 0,
+		    sc->sc_tx_max_bufs, ENA_MAX_FRAME_LEN, 0,
 		    BUS_DMA_WAITOK | BUS_DMA_64BIT,
 		    &eq->eq_tx_buf[i].etx_map) != 0)
 			goto fail;
@@ -2280,7 +2280,7 @@ ena_start(struct ifqueue *ifq)
 		 * accounts for the policy.
 		 */
 		if (!ena_com_sq_have_enough_space(eq->eq_tx_sq,
-		    ENA_PKT_MAX_BUFS + 2)) {
+		    eq->eq_sc->sc_tx_max_bufs + 2)) {
 			ifq_set_oactive(ifq);
 			break;
 		}
