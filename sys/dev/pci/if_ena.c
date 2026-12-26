@@ -1997,13 +1997,19 @@ ena_rxeof(struct ena_queue *eq)
 		if (mh == NULL)
 			break;
 
-		/* RX checksum results. */
+		/*
+		 * RX checksum results.  The L4 result only means something
+		 * for an unfragmented TCP or UDP packet the device checked.
+		 */
 		if (rx_ctx.l3_proto == ENA_ETH_IO_L3_PROTO_IPV4 &&
 		    !rx_ctx.l3_csum_err)
 			SET(mh->m_pkthdr.csum_flags, M_IPV4_CSUM_IN_OK);
-		if (rx_ctx.l4_csum_checked && !rx_ctx.l4_csum_err) {
-			SET(mh->m_pkthdr.csum_flags,
-			    M_TCP_CSUM_IN_OK | M_UDP_CSUM_IN_OK);
+		if (!rx_ctx.frag && rx_ctx.l4_csum_checked &&
+		    !rx_ctx.l4_csum_err) {
+			if (rx_ctx.l4_proto == ENA_ETH_IO_L4_PROTO_TCP)
+				SET(mh->m_pkthdr.csum_flags, M_TCP_CSUM_IN_OK);
+			else if (rx_ctx.l4_proto == ENA_ETH_IO_L4_PROTO_UDP)
+				SET(mh->m_pkthdr.csum_flags, M_UDP_CSUM_IN_OK);
 		}
 
 		eq->eq_kst_rx_packets++;
