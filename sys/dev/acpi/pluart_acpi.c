@@ -49,7 +49,12 @@ const struct cfattach pluart_acpi_ca = {
 
 const char *pluart_hids[] = {
 	"ARMH0011",
-	"ARMH0061",	/* ARM SBSA Generic UART */
+	/*
+	 * The PL061 GPIO controller's HID.  Amazon EC2 arm64 instances
+	 * present the device that pluart(4) attaches as their console
+	 * under it.
+	 */
+	"ARMH0061",
 	NULL
 };
 
