@@ -29,7 +29,7 @@ struct ena_softc {
 	unsigned int sc_nqueues, sc_tx_ring_size, sc_rx_ring_size;
 	unsigned int sc_tx_offload_cap;
 	unsigned int sc_admin_up;
-	int sc_admin_initialized, sc_rss_ready, sc_up;
+	int sc_admin_initialized, sc_rss_ready, sc_up, sc_dev_quiesced;
 	void *sc_admin_ih;
 };
 struct ena_com_dev_get_features_ctx {
