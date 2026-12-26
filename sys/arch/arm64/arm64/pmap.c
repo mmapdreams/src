@@ -1088,6 +1088,12 @@ pmap_vp_destroy(pmap_t pm)
 vaddr_t virtual_avail;
 int	pmap_virtual_space_called;
 
+/*
+ * The kernel map ends 16GB above VM_MIN_KERNEL_ADDRESS unless
+ * initarm() finds enough physical memory to need more.
+ */
+vaddr_t virtual_end = VM_MIN_KERNEL_ADDRESS + 16UL * 1024 * 1024 * 1024 - 1;
+
 static inline uint64_t
 VP_Lx(paddr_t pa)
 {
@@ -1131,7 +1137,7 @@ pmap_kvp_init(void)
 	 * To simplify the code, we always allocate full tables at
 	 * level 3, so take that into account.
 	 */
-	npteds = (VM_MAX_KERNEL_ADDRESS - pmap_maxkvaddr + 1) / PAGE_SIZE;
+	npteds = (virtual_end - pmap_maxkvaddr + 1) / PAGE_SIZE;
 	npteds = roundup(npteds, VP_IDX3_CNT);
 	npages = howmany(npteds, PAGE_SIZE / (sizeof(struct pte_desc)));
 	npages += 2 * howmany(npteds, VP_IDX3_CNT);
@@ -2101,7 +2107,7 @@ void
 pmap_virtual_space(vaddr_t *start, vaddr_t *end)
 {
 	*start = virtual_avail;
-	*end = VM_MAX_KERNEL_ADDRESS;
+	*end = virtual_end;
 
 	/* Prevent further KVA stealing. */
 	pmap_virtual_space_called = 1;
