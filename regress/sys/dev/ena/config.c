@@ -12,6 +12,7 @@
 #include "driver.h"
 
 #define MIN(a, b) (((a) < (b)) ? (a) : (b))
+#define MAX(a, b) (((a) > (b)) ? (a) : (b))
 #define powerof2(x) ((((x) - 1) & (x)) == 0)
 
 struct ena_com_dev {
@@ -20,7 +21,7 @@ struct ena_com_dev {
 };
 struct ena_softc {
 	struct ena_com_dev *sc_ena_dev;
-	unsigned int sc_tx_ring_size, sc_rx_ring_size;
+	unsigned int sc_tx_ring_size, sc_rx_ring_size, sc_tx_max_bufs;
 };
 
 static char console[256];
@@ -175,11 +176,43 @@ llq_cases(bool use_ext)
 	count_case("LLQ in use, 16 LLQs above 8 host queues", 8);
 }
 
+/* Each layout has its own field; the other one must not be read. */
+static void
+bufs_case(bool use_ext, uint16_t descs, unsigned int expected)
+{
+	char name[64];
+	int rc;
+
+	device(use_ext, 8, 1024);
+	ext->max_per_packet_tx_descs = use_ext ? descs : 3;
+	legacy->max_packet_tx_descs = use_ext ? 3 : descs;
+	sc.sc_tx_max_bufs = 0xdead;
+	rc = ena_calc_io_queue_size(&sc, &feat);
+	snprintf(name, sizeof(name), "%u descriptors per TX packet", descs);
+	verdict(name, rc != 0 || sc.sc_tx_max_bufs != expected);
+	printf(" rc=%d bufs=%u expected=%u\n", rc, sc.sc_tx_max_bufs,
+	    expected);
+}
+
+static void
+bufs_cases(bool use_ext)
+{
+	bufs_case(use_ext, 0, ENA_PKT_MAX_BUFS);
+	bufs_case(use_ext, 1, 1);
+	bufs_case(use_ext, 2, 1);
+	bufs_case(use_ext, 8, 7);
+	bufs_case(use_ext, ENA_PKT_MAX_BUFS, ENA_PKT_MAX_BUFS - 1);
+	bufs_case(use_ext, ENA_PKT_MAX_BUFS + 1, ENA_PKT_MAX_BUFS);
+	bufs_case(use_ext, 0xffff, ENA_PKT_MAX_BUFS);
+}
+
 int
 main(void)
 {
 	llq_cases(true);
 	llq_cases(false);
+	bufs_cases(true);
+	bufs_cases(false);
 	printf("failed=%d cases=%d\n", failed, cases);
 	return failed != 0;
 }

@@ -234,6 +234,7 @@ struct ena_softc {
 
 	unsigned int		 sc_tx_ring_size;
 	unsigned int		 sc_rx_ring_size;
+	unsigned int		 sc_tx_max_bufs; /* data buffers per TX packet */
 	uint32_t		 sc_max_mtu;
 	uint32_t		 sc_tx_offload_cap;
 	uint8_t			 sc_dev_enaddr[ETHER_ADDR_LEN]; /* device's own */
