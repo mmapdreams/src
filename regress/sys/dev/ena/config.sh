@@ -15,7 +15,7 @@ copy { print }
 copy && /^}/ { copy = 0 }
 ' "$src" > "$work/driver.c"
 # The driver's own limits and the feature answers it reads them from.
-limits='DEFAULT_[TR]X_DESC|MIN_RING_SIZE|MAX_NUM_IO_QUEUES'
+limits='DEFAULT_[TR]X_DESC|MIN_RING_SIZE|PKT_MAX_BUFS|MAX_NUM_IO_QUEUES'
 {
 	cat "$pci/if_enavar.h" "$pci/ena-com/ena_com.h" |
 	    grep -E "^#define[[:space:]]+ENA_($limits)[[:space:]]"

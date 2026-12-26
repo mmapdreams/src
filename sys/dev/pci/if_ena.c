@@ -991,7 +991,7 @@ ena_calc_io_queue_size(struct ena_softc *sc,
     struct ena_com_dev_get_features_ctx *feat)
 {
 	struct ena_com_dev *ena_dev = sc->sc_ena_dev;
-	unsigned int tx_sq, tx_cq, tx_max, rx_max;
+	unsigned int tx_sq, tx_cq, tx_max, rx_max, tx_descs;
 
 	if (ena_dev->supported_features & BIT(ENA_ADMIN_MAX_QUEUES_EXT)) {
 		struct ena_admin_queue_ext_feature_fields *ext =
@@ -1000,10 +1000,12 @@ ena_calc_io_queue_size(struct ena_softc *sc,
 		tx_sq = ext->max_tx_sq_depth;
 		tx_cq = ext->max_tx_cq_depth;
 		rx_max = MIN(ext->max_rx_sq_depth, ext->max_rx_cq_depth);
+		tx_descs = ext->max_per_packet_tx_descs;
 	} else {
 		tx_sq = feat->max_queues.max_sq_depth;
 		tx_cq = feat->max_queues.max_cq_depth;
 		rx_max = MIN(tx_sq, tx_cq);
+		tx_descs = feat->max_queues.max_packet_tx_descs;
 	}
 
 	/* An LLQ has its own depth limit in place of the host SQ's. */
@@ -1023,6 +1025,14 @@ ena_calc_io_queue_size(struct ena_softc *sc,
 
 	sc->sc_tx_ring_size = MIN(ENA_DEFAULT_TX_DESC, tx_max);
 	sc->sc_rx_ring_size = MIN(ENA_DEFAULT_RX_DESC, rx_max);
+
+	/*
+	 * The device's limit on the descriptors of one TX packet counts the
+	 * metadata descriptor.  A device that advertises 0 has no limit.
+	 */
+	if (tx_descs == 0)
+		tx_descs = ENA_PKT_MAX_BUFS + 1;
+	sc->sc_tx_max_bufs = MIN(MAX(tx_descs - 1, 1), ENA_PKT_MAX_BUFS);
 
 	/*
 	 * Below this the RX ring cannot hold the low-water mark that

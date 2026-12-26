@@ -47,7 +47,8 @@ config.sh compiles ena_calc_max_io_queues() and ena_calc_io_queue_size()
 from the driver against the HAL's feature structures and a model device
 that only answers feature queries.  It checks that the TX ring depth and
 the queue count follow the device's LLQ limits when LLQ placement is in
-use and its host-memory limits when it is not, for both the extended and
-the legacy queue feature.
+use and its host-memory limits when it is not, and that the number of
+data buffers allowed in one TX packet follows the device's per-packet
+descriptor limit, for both the extended and the legacy queue feature.
 
 	sh regress/sys/dev/ena/config.sh sys/dev/pci/if_ena.c
