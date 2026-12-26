@@ -21,6 +21,7 @@ awk '
 /^ena_recover_later\(struct ena_softc \*sc, int error\)/ { print "void"; copy = 1 }
 /^ena_tick\(void \*arg\)/ { print "void"; copy = 1 }
 /^ena_ioctl\(struct ifnet \*ifp,/ { print "int"; copy = 1 }
+/^ena_detach\(struct device \*self, int flags\)/ { print "int"; copy = 1 }
 copy { print }
 copy && /^}/ { copy = 0 }
 ' "$src" > "$work/driver.c"
