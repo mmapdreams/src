@@ -17,7 +17,7 @@ enum {
 	ENA_ADMIN_KEEP_ALIVE = 4
 };
 struct ena_com_dev {
-	int unused;
+	bool admin_dead;
 };
 struct ena_queue {
 	unsigned int eq_tx_prod, eq_tx_cons, eq_tx_stall_ticks;
@@ -65,6 +65,12 @@ ena_com_admin_init(struct ena_com_dev *d, int *h)
 	(void)d;
 	(void)h;
 	return 0;
+}
+
+static bool
+ena_com_get_admin_running_state(struct ena_com_dev *d)
+{
+	return !d->admin_dead;
 }
 
 static void
@@ -234,6 +240,22 @@ run_reinit(void)
 	return bad;
 }
 
+/* An admin command timed out while the datapath runs on. */
+static int
+run_admin_dead(void)
+{
+	int bad;
+
+	bad = run_case("admin queue running", false, 0, 1000, false, 0);
+	dev.admin_dead = true;
+	resets = timer_arms = 0;
+	ena_tick(&sc);
+	bad |= resets != 1;
+	printf("admin queue stopped while running: %s resets=%u expected=1\n",
+	    bad ? "FAIL" : "PASS", resets);
+	return bad;
+}
+
 int
 main(void)
 {
@@ -268,6 +290,7 @@ main(void)
 	    run_case("zero hint retains default", true, 0, 7000, false, 1);
 	failed += run_case(
 	    "TX watchdog with keep-alive group absent", false, 0, 100, true, 1);
-	printf("failed=%d cases=17\n", failed);
+	failed += run_admin_dead();
+	printf("failed=%d cases=18\n", failed);
 	return failed != 0;
 }

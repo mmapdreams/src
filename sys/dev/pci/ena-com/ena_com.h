@@ -582,9 +582,18 @@ int ena_com_create_io_queue(struct ena_com_dev *ena_dev,
  * @qid - the caller virtual queue id.
  *
  * @return - 0 when the device acknowledged the destruction, negative value
- * on failure (the host side is freed regardless).
+ * on failure (the host side is then kept, see ena_com_free_io_queue).
  */
 int ena_com_destroy_io_queue(struct ena_com_dev *ena_dev, u16 qid);
+
+/* ena_com_free_io_queue - Free the host side of an IO queue.
+ * @ena_dev: ENA communication layer struct
+ * @qid - the caller virtual queue id.
+ *
+ * For a queue the device has lost in a reset, or one whose destruction it
+ * did not acknowledge before that reset.
+ */
+void ena_com_free_io_queue(struct ena_com_dev *ena_dev, u16 qid);
 
 /* ena_com_get_io_handlers - Return the io queue handlers
  * @ena_dev: ENA communication layer struct

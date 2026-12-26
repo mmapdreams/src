@@ -2257,9 +2257,9 @@ error:
 }
 
 /*
- * Returns 0 only when the device acknowledged both DESTROY commands, so the
- * caller knows whether the host buffers posted to the queue may be reused.
- * The host side is freed either way.
+ * Returns 0 only when the device acknowledged both DESTROY commands.  Until
+ * it has, or has been reset, it may still write into the rings, so the host
+ * side is kept; ena_com_free_io_queue() releases it after a reset.
  */
 int ena_com_destroy_io_queue(struct ena_com_dev *ena_dev, u16 qid)
 {
@@ -2281,9 +2281,20 @@ int ena_com_destroy_io_queue(struct ena_com_dev *ena_dev, u16 qid)
 	if (ret == 0)
 		ret = rc;
 
-	ena_com_io_queue_free(ena_dev, io_sq, io_cq);
+	if (ret == 0)
+		ena_com_io_queue_free(ena_dev, io_sq, io_cq);
 
 	return ret;
+}
+
+/* Release the host side of a queue the device no longer has. */
+void ena_com_free_io_queue(struct ena_com_dev *ena_dev, u16 qid)
+{
+	if (unlikely(qid >= ENA_TOTAL_NUM_QUEUES))
+		return;
+
+	ena_com_io_queue_free(ena_dev, &ena_dev->io_sq_queues[qid],
+			      &ena_dev->io_cq_queues[qid]);
 }
 
 int ena_com_get_link_params(struct ena_com_dev *ena_dev,

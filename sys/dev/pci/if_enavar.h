@@ -248,6 +248,7 @@ struct ena_softc {
 
 	int			 sc_up;		/* IFF_RUNNING shadow */
 	int			 sc_dev_quiesced; /* device reset acked, no IO queues */
+	int			 sc_io_unacked;	/* a queue outlived its teardown */
 
 	/* Serialises the per-queue kstat read callbacks. */
 	struct mutex		 sc_kstat_mtx;
