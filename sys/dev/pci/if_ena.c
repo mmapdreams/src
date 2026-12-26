@@ -445,8 +445,19 @@ ena_attach(struct device *parent, struct device *self, void *aux)
 	memcpy(sc->sc_dev_enaddr, feat.dev_attr.mac_addr, ETHER_ADDR_LEN);
 	sc->sc_max_io_queues = ena_calc_max_io_queues(sc, &feat);
 
-	if (ena_calc_io_queue_size(sc, &feat) != 0)
+	if (ena_calc_io_queue_size(sc, &feat) != 0) {
+		if (sc->sc_tx_ring_size == 0)
+			printf(": device advertises no ring depth\n");
+		else
+			printf(": ring depth %u tx / %u rx below the minimum "
+			    "%u\n", sc->sc_tx_ring_size, sc->sc_rx_ring_size,
+			    ENA_MIN_RING_SIZE);
 		goto destroy_dev;
+	}
+	if (sc->sc_tx_ring_size != ENA_DEFAULT_TX_DESC ||
+	    sc->sc_rx_ring_size != ENA_DEFAULT_RX_DESC)
+		printf(": %u tx / %u rx descriptors", sc->sc_tx_ring_size,
+		    sc->sc_rx_ring_size);
 
 	/*
 	 * The admin interrupt queues the link task as soon as it is enabled,
@@ -985,6 +996,10 @@ ena_calc_max_io_queues(struct ena_softc *sc,
  * direction is bounded by the shallower of its submission and completion
  * queue.  Ring depth must be a power of two, so the advertised maximum is
  * rounded down rather than used directly.
+ *
+ * This runs at attach and again at every reset, so it prints nothing.  On
+ * failure the ring sizes are what was refused, 0 if the device advertised no
+ * depth at all.
  */
 int
 ena_calc_io_queue_size(struct ena_softc *sc,
@@ -1014,7 +1029,7 @@ ena_calc_io_queue_size(struct ena_softc *sc,
 	tx_max = MIN(tx_sq, tx_cq);
 
 	if (tx_max == 0 || rx_max == 0) {
-		printf(": device advertises no ring depth\n");
+		sc->sc_tx_ring_size = sc->sc_rx_ring_size = 0;
 		return (1);
 	}
 
@@ -1039,18 +1054,8 @@ ena_calc_io_queue_size(struct ena_softc *sc,
 	 * ena_init() seeds it with, so refill would never make progress.
 	 */
 	if (sc->sc_tx_ring_size < ENA_MIN_RING_SIZE ||
-	    sc->sc_rx_ring_size < ENA_MIN_RING_SIZE) {
-		printf(": ring depth %u tx / %u rx below the minimum %u\n",
-		    sc->sc_tx_ring_size, sc->sc_rx_ring_size,
-		    ENA_MIN_RING_SIZE);
+	    sc->sc_rx_ring_size < ENA_MIN_RING_SIZE)
 		return (1);
-	}
-
-	if (sc->sc_tx_ring_size != ENA_DEFAULT_TX_DESC ||
-	    sc->sc_rx_ring_size != ENA_DEFAULT_RX_DESC) {
-		printf(": %u tx / %u rx descriptors", sc->sc_tx_ring_size,
-		    sc->sc_rx_ring_size);
-	}
 
 	return (0);
 }
