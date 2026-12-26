@@ -211,6 +211,9 @@ int	ena_intr_queue(void *);
 int	ena_intr_admin(void *);
 
 /* control */
+void	ena_aenq_link_change(void *, struct ena_admin_aenq_entry *);
+void	ena_aenq_keep_alive(void *, struct ena_admin_aenq_entry *);
+void	ena_aenq_default(void *, struct ena_admin_aenq_entry *);
 void	ena_tick(void *);
 void	ena_reset_task(void *);
 void	ena_link_task(void *);
@@ -309,7 +312,7 @@ ena_rss_key_fill(void *key, size_t size)
  * AENQ (async event) handlers
  * ------------------------------------------------------------------------ */
 
-static void
+void
 ena_aenq_link_change(void *data, struct ena_admin_aenq_entry *aenq_e)
 {
 	struct ena_softc *sc = data;
@@ -327,7 +330,7 @@ ena_aenq_link_change(void *data, struct ena_admin_aenq_entry *aenq_e)
 	task_add(systq, &sc->sc_link_task);
 }
 
-static void
+void
 ena_aenq_keep_alive(void *data, struct ena_admin_aenq_entry *aenq_e)
 {
 	struct ena_softc *sc = data;
@@ -335,7 +338,7 @@ ena_aenq_keep_alive(void *data, struct ena_admin_aenq_entry *aenq_e)
 	sc->sc_keep_alive_ts = getnsecuptime();
 }
 
-static void
+void
 ena_aenq_default(void *data, struct ena_admin_aenq_entry *aenq_e)
 {
 	/* Notifications and warnings: nothing to act on. */
@@ -833,8 +836,8 @@ ena_setup_interrupts(struct ena_softc *sc, struct pci_attach_args *pa)
 		return (1);
 	}
 	intrstr = pci_intr_string(sc->sc_pc, ih);
-	sc->sc_admin_ih = pci_intr_establish(sc->sc_pc, ih, IPL_NET | IPL_MPSAFE,
-	    ena_intr_admin, sc, ENA_DEVNAME(sc));
+	sc->sc_admin_ih = pci_intr_establish(sc->sc_pc, ih,
+	    IPL_NET | IPL_MPSAFE, ena_intr_admin, sc, ENA_DEVNAME(sc));
 	if (sc->sc_admin_ih == NULL) {
 		printf(": can't establish admin interrupt");
 		return (1);
@@ -1134,9 +1137,11 @@ ena_setup_ifp(struct ena_softc *sc, uint8_t *mac)
 	ifp->if_capabilities = IFCAP_VLAN_MTU;
 	if (ISSET(cap, ENA_ADMIN_FEATURE_OFFLOAD_DESC_TX_L3_CSUM_IPV4_MASK))
 		ifp->if_capabilities |= IFCAP_CSUM_IPv4;
-	if (ISSET(cap, ENA_ADMIN_FEATURE_OFFLOAD_DESC_TX_L4_IPV4_CSUM_PART_MASK))
+	if (ISSET(cap,
+	    ENA_ADMIN_FEATURE_OFFLOAD_DESC_TX_L4_IPV4_CSUM_PART_MASK))
 		ifp->if_capabilities |= IFCAP_CSUM_TCPv4 | IFCAP_CSUM_UDPv4;
-	if (ISSET(cap, ENA_ADMIN_FEATURE_OFFLOAD_DESC_TX_L4_IPV6_CSUM_PART_MASK))
+	if (ISSET(cap,
+	    ENA_ADMIN_FEATURE_OFFLOAD_DESC_TX_L4_IPV6_CSUM_PART_MASK))
 		ifp->if_capabilities |= IFCAP_CSUM_TCPv6 | IFCAP_CSUM_UDPv6;
 #ifndef SMALL_KERNEL
 	/*
@@ -2143,9 +2148,9 @@ ena_encap(struct ena_queue *eq, struct mbuf *m)
 	map = tb->etx_map;
 
 	/*
-	 * Copy the pushed bytes into a per-queue buffer rather than pulling them
-	 * up in the mbuf: the push is a fixed length that can exceed the whole
-	 * packet, which m_pullup(9) cannot satisfy.
+	 * Copy the pushed bytes into a per-queue buffer rather than pulling
+	 * them up in the mbuf: the push is a fixed length that can exceed the
+	 * whole packet, which m_pullup(9) cannot satisfy.
 	 *
 	 * A packet that fits entirely inside the push needs no DMA at all --
 	 * the device already has every byte -- so it is not mapped, and
@@ -2285,7 +2290,8 @@ ena_start(struct ifqueue *ifq)
 
 #if NBPFILTER > 0
 		if (ifq->ifq_if->if_bpf != NULL)
-			bpf_mtap_ether(ifq->ifq_if->if_bpf, m, BPF_DIRECTION_OUT);
+			bpf_mtap_ether(ifq->ifq_if->if_bpf, m,
+			    BPF_DIRECTION_OUT);
 #endif
 		post = 1;
 	}
@@ -2485,7 +2491,8 @@ ena_tick(void *arg)
 	for (i = 0; i < sc->sc_nqueues; i++) {
 		struct ena_queue *eq = &sc->sc_queues[i];
 		int outstanding = (eq->eq_tx_prod != eq->eq_tx_cons);
-		int progressed = (eq->eq_tx_completions != eq->eq_tx_stall_last);
+		int progressed =
+		    (eq->eq_tx_completions != eq->eq_tx_stall_last);
 
 		if (!outstanding || progressed) {
 			eq->eq_tx_stall_last = eq->eq_tx_completions;
@@ -2643,7 +2650,8 @@ ena_reset_device(struct ena_softc *sc)
 	 */
 	if (memcmp(feat.dev_attr.mac_addr, sc->sc_dev_enaddr,
 	    ETHER_ADDR_LEN) != 0 || feat.dev_attr.max_mtu < ifp->if_mtu ||
-	    (feat.offload.tx & sc->sc_tx_offload_cap) != sc->sc_tx_offload_cap ||
+	    (feat.offload.tx & sc->sc_tx_offload_cap) !=
+	    sc->sc_tx_offload_cap ||
 	    ena_calc_max_io_queues(sc, &feat) < sc->sc_nqueues) {
 		error = ENXIO;
 		goto fail;

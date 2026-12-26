@@ -103,10 +103,14 @@ const char *ena_dev_name(void *);
 #define ena_trace(ctx, level, fmt, args...)				\
 	ena_log((ctx)->dmadev, level, "%s(): " fmt, __func__, ##args)
 
-#define ena_trc_dbg(ctx, format, arg...)	ena_trace(ctx, DBG, format, ##arg)
-#define ena_trc_info(ctx, format, arg...)	ena_trace(ctx, INFO, format, ##arg)
-#define ena_trc_warn(ctx, format, arg...)	ena_trace(ctx, WARN, format, ##arg)
-#define ena_trc_err(ctx, format, arg...)	ena_trace(ctx, ERR, format, ##arg)
+#define ena_trc_dbg(ctx, format, arg...)				\
+	ena_trace(ctx, DBG, format, ##arg)
+#define ena_trc_info(ctx, format, arg...)				\
+	ena_trace(ctx, INFO, format, ##arg)
+#define ena_trc_warn(ctx, format, arg...)				\
+	ena_trace(ctx, WARN, format, ##arg)
+#define ena_trc_err(ctx, format, arg...)				\
+	ena_trace(ctx, ERR, format, ##arg)
 
 #define ENA_WARN(cond, ctx, format, arg...)				\
 	do {								\
