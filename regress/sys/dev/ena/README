@@ -34,3 +34,12 @@ when keep-alive monitoring is disabled.
 
 The model tests watchdog policy, not DMA, interrupt delivery or hardware
 reset ordering.
+
+ENA poll deadline regression
+
+poll.sh compiles ena_sleep_us() and the HAL's deadline macros from
+ena_plat.h against a clock that stands still while the kernel is cold, as
+the system clock does during autoconfiguration and after a panic.  A poll
+for something that never happens must still time out there.
+
+	sh regress/sys/dev/ena/poll.sh sys/dev/pci/if_ena.c
