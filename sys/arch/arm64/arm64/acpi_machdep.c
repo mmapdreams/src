@@ -157,8 +157,14 @@ acpi_intr_establish(int irq, int flags, int level,
 	if (ic == NULL)
 		return NULL;
 
-	interrupt[0] = 0;
-	interrupt[1] = irq - 32;
+	if (irq >= 4096) {
+		/* extended SPI */
+		interrupt[0] = 2;
+		interrupt[1] = irq - 4096;
+	} else {
+		interrupt[0] = 0;
+		interrupt[1] = irq - 32;
+	}
 	if (flags & LR_EXTIRQ_MODE) { /* edge */
 		if (flags & LR_EXTIRQ_POLARITY)
 			interrupt[2] = 0x2; /* falling */

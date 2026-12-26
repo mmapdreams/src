@@ -73,6 +73,8 @@
 #define  GICD_CTLR_ARE_NS		(1 << 4)
 #define  GICD_CTLR_DS			(1 << 6)
 #define GICD_TYPER		0x0004
+#define  GICD_TYPER_ESPI		(1 << 8)
+#define  GICD_TYPER_ESPI_RANGE(x)	(((x) >> 27) & 0x1f)
 #define  GICD_TYPER_MBIS		(1 << 16)
 #define  GICD_TYPER_LPIS		(1 << 17)
 #define  GICD_TYPER_ITLINE_M		0x1f
@@ -94,6 +96,15 @@
 #define GICD_IGRPMODR(i)	(0x0d00 + (IRQ_TO_REG32(i) * 4))
 #define GICD_NSACR(i)		(0x0e00 + (IRQ_TO_REG16(i) * 4))
 #define GICD_IROUTER(i)		(0x6000 + ((i) * 8))
+/* extended SPIs; ESPI_BASE is a multiple of 1024, so the same shifts work */
+#define GICD_IGROUPRE(i)	(0x1000 + (IRQ_TO_REG32(i) * 4))
+#define GICD_ISENABLERE(i)	(0x1200 + (IRQ_TO_REG32(i) * 4))
+#define GICD_ICENABLERE(i)	(0x1400 + (IRQ_TO_REG32(i) * 4))
+#define GICD_ICACTIVERE(i)	(0x1c00 + (IRQ_TO_REG32(i) * 4))
+#define GICD_IPRIORITYRE(i)	(0x2000 + ((i) - ESPI_BASE))
+#define GICD_ICFGRE(i)		(0x3000 + (IRQ_TO_REG16(i) * 4))
+#define GICD_IGRPMODRE(i)	(0x3400 + (IRQ_TO_REG32(i) * 4))
+#define GICD_IROUTERE(i)	(0x8000 + (((i) - ESPI_BASE) * 8))
 
 /* redistributor registers */
 #define GICR_CTLR		0x00000
@@ -134,6 +145,7 @@
 
 #define PPI_BASE		16
 #define SPI_BASE		32
+#define ESPI_BASE		4096
 #define LPI_BASE		8192
 
 #define IRQ_TO_REG32(i)		(((i) >> 5) & 0x1f)
@@ -171,6 +183,7 @@ struct agintc_softc {
 	uint16_t		*sc_processor;
 	int			 sc_cpuremap[MAXCPUS];
 	int			 sc_nintr;
+	int			 sc_nespi;
 	int			 sc_nlpi;
 	bus_addr_t		 sc_mbi_addr;
 	int			 sc_mbi_nranges;
@@ -243,6 +256,9 @@ void		agintc_enable_wakeup(void);
 void		agintc_disable_wakeup(void);
 void		agintc_calc_mask(void);
 void		agintc_calc_irq(struct agintc_softc *sc, int irq);
+int		agintc_irq_valid(struct agintc_softc *, int);
+int		agintc_handler_irq(struct agintc_softc *, int);
+struct intrq	*agintc_intrq(struct agintc_softc *, int);
 void		*agintc_intr_establish(int, int, int, struct cpu_info *,
 		    int (*)(void *), void *, char *);
 void		*agintc_intr_establish_fdt(void *cookie, int *cell, int level,
@@ -320,7 +336,7 @@ agintc_attach(struct device *parent, struct device *self, void *aux)
 	uint32_t		 ctrl, bits;
 	uint32_t		 affinity;
 	uint64_t		 redist_stride;
-	int			 i, nbits, nintr;
+	int			 i, nbits, nintr, nespi;
 	int			 idx, offset, nredist;
 #ifdef MULTIPROCESSOR
 	int			 ipiirq;
@@ -446,6 +462,17 @@ agintc_attach(struct device *parent, struct device *self, void *aux)
 	nintr += 32; /* ICD_ICTR + 1, irq 0-31 is SGI, 32+ is PPI */
 	sc->sc_nintr = nintr;
 
+	/*
+	 * GICv3.1 extended SPIs are INTIDs 4096 and up, with register
+	 * blocks of their own.  The CPU interface has to be able to
+	 * report them.
+	 */
+	nespi = 0;
+	__asm volatile("mrs %x0, "STR(ICC_CTLR_EL1) : "=r"(ctrl));
+	if ((typer & GICD_TYPER_ESPI) && (ctrl & ICC_CTLR_EL1_EXTRANGE))
+		nespi = 32 * (GICD_TYPER_ESPI_RANGE(typer) + 1);
+	sc->sc_nespi = nespi;
+
 	agintc_sc = sc; /* save this for global access */
 
 	/* find the redistributors. */
@@ -479,7 +506,10 @@ agintc_attach(struct device *parent, struct device *self, void *aux)
 	}
 
 	sc->sc_num_redist = nredist;
-	printf(" nirq %d nredist %d", nintr, sc->sc_num_redist);
+	printf(" nirq %d", nintr);
+	if (nespi > 0)
+		printf(" nespi %d", nespi);
+	printf(" nredist %d", sc->sc_num_redist);
 	
 	sc->sc_r_ioh = mallocarray(sc->sc_num_redist,
 	    sizeof(*sc->sc_r_ioh), M_DEVBUF, M_WAITOK);
@@ -570,11 +600,31 @@ agintc_attach(struct device *parent, struct device *self, void *aux)
 		    GICD_ICFGR(i * 16), 0);
 	}
 
+	/* The same for the extended SPIs. */
+	for (i = ESPI_BASE; i < ESPI_BASE + nespi; i += 32) {
+		bus_space_write_4(sc->sc_iot, sc->sc_d_ioh,
+		    GICD_ICACTIVERE(i), ~0);
+		bus_space_write_4(sc->sc_iot, sc->sc_d_ioh,
+		    GICD_ICENABLERE(i), ~0);
+		bus_space_write_4(sc->sc_iot, sc->sc_d_ioh,
+		    GICD_IGROUPRE(i), ~0);
+		bus_space_write_4(sc->sc_iot, sc->sc_d_ioh,
+		    GICD_IGRPMODRE(i), 0);
+	}
+	for (i = ESPI_BASE; i < ESPI_BASE + nespi; i += 4) {
+		bus_space_write_4(sc->sc_iot, sc->sc_d_ioh,
+		    GICD_IPRIORITYRE(i), 0xffffffff);
+	}
+	for (i = ESPI_BASE; i < ESPI_BASE + nespi; i += 16) {
+		bus_space_write_4(sc->sc_iot, sc->sc_d_ioh,
+		    GICD_ICFGRE(i), 0);
+	}
+
 	agintc_cpuinit();
 
-	sc->sc_handler = mallocarray(nintr,
+	sc->sc_handler = mallocarray(nintr + nespi,
 	    sizeof(*sc->sc_handler), M_DEVBUF, M_ZERO | M_WAITOK);
-	for (i = 0; i < nintr; i++)
+	for (i = 0; i < nintr + nespi; i++)
 		TAILQ_INIT(&sc->sc_handler[i].iq_list);
 	sc->sc_lpi = mallocarray(sc->sc_nlpi,
 	    sizeof(*sc->sc_lpi), M_DEVBUF, M_ZERO | M_WAITOK);
@@ -704,16 +754,19 @@ void
 agintc_restore(struct agintc_softc *sc)
 {
 	struct intrhand *ih;
+	struct intrq *iq;
 	uint8_t *prop;
-	int irq;
+	int i, irq;
 
-	for (irq = 0; irq < sc->sc_nintr; irq++) {
-		if (TAILQ_EMPTY(&sc->sc_handler[irq].iq_list))
+	for (i = 0; i < sc->sc_nintr + sc->sc_nespi; i++) {
+		iq = &sc->sc_handler[i];
+		if (TAILQ_EMPTY(&iq->iq_list))
 			continue;
 
-		ih = TAILQ_FIRST(&sc->sc_handler[irq].iq_list);
+		irq = agintc_handler_irq(sc, i);
+		ih = TAILQ_FIRST(&iq->iq_list);
 		agintc_intr_config(sc, irq, ih->ih_type);
-		agintc_set_priority(sc, irq, sc->sc_handler[irq].iq_irq_min);
+		agintc_set_priority(sc, irq, iq->iq_irq_min);
 		agintc_route(sc, irq, IRQ_ENABLE, ih->ih_ci);
 		agintc_intr_enable(sc, irq);
 	}
@@ -827,7 +880,10 @@ agintc_set_priority(struct agintc_softc *sc, int irq, int ipl)
 
 	prival = ((0xff - ipl) << sc->sc_prio_shift) & 0xff;
 
-	if (irq >= SPI_BASE) {
+	if (irq >= ESPI_BASE) {
+		bus_space_write_1(sc->sc_iot, sc->sc_d_ioh,
+		    GICD_IPRIORITYRE(irq), prival);
+	} else if (irq >= SPI_BASE) {
 		bus_space_write_1(sc->sc_iot, sc->sc_d_ioh,
 		    GICD_IPRIORITYR(irq), prival);
 	} else  {
@@ -861,23 +917,25 @@ agintc_enable_wakeup(void)
 {
 	struct agintc_softc *sc = agintc_sc;
 	struct intrhand *ih;
+	struct intrq *iq;
 	uint8_t *prop;
-	int irq, wakeup;
+	int i, irq, wakeup;
 
-	for (irq = 0; irq < sc->sc_nintr; irq++) {
+	for (i = 0; i < sc->sc_nintr + sc->sc_nespi; i++) {
+		iq = &sc->sc_handler[i];
 		/* No handler? Disabled already. */
-		if (TAILQ_EMPTY(&sc->sc_handler[irq].iq_list))
+		if (TAILQ_EMPTY(&iq->iq_list))
 			continue;
 		/* Unless we're WAKEUP, disable. */
 		wakeup = 0;
-		TAILQ_FOREACH(ih, &sc->sc_handler[irq].iq_list, ih_list) {
+		TAILQ_FOREACH(ih, &iq->iq_list, ih_list) {
 			if (ih->ih_flags & IPL_WAKEUP) {
 				wakeup = 1;
 				break;
 			}
 		}
 		if (!wakeup)
-			agintc_intr_disable(sc, irq);
+			agintc_intr_disable(sc, agintc_handler_irq(sc, i));
 	}
 
 	for (irq = 0; irq < sc->sc_nlpi; irq++) {
@@ -911,7 +969,10 @@ agintc_intr_enable(struct agintc_softc *sc, int irq)
 	int hwcpu = sc->sc_cpuremap[ci->ci_cpuid];
 	int bit = 1 << IRQ_TO_REG32BIT(irq);
 
-	if (irq >= 32) {
+	if (irq >= ESPI_BASE) {
+		bus_space_write_4(sc->sc_iot, sc->sc_d_ioh,
+		    GICD_ISENABLERE(irq), bit);
+	} else if (irq >= 32) {
 		bus_space_write_4(sc->sc_iot, sc->sc_d_ioh,
 		    GICD_ISENABLER(irq), bit);
 	} else {
@@ -926,7 +987,10 @@ agintc_intr_disable(struct agintc_softc *sc, int irq)
 	struct cpu_info	*ci = curcpu();
 	int hwcpu = sc->sc_cpuremap[ci->ci_cpuid];
 
-	if (irq >= 32) {
+	if (irq >= ESPI_BASE) {
+		bus_space_write_4(sc->sc_iot, sc->sc_d_ioh,
+		    GICD_ICENABLERE(irq), 1 << IRQ_TO_REG32BIT(irq));
+	} else if (irq >= 32) {
 		bus_space_write_4(sc->sc_iot, sc->sc_d_ioh,
 		    GICD_ICENABLER(irq), 1 << IRQ_TO_REG32BIT(irq));
 	} else {
@@ -938,40 +1002,71 @@ agintc_intr_disable(struct agintc_softc *sc, int irq)
 void
 agintc_intr_config(struct agintc_softc *sc, int irq, int type)
 {
+	bus_size_t icfgr;
 	uint32_t reg;
 
 	/* Don't dare to change SGIs or PPIs (yet) */
 	if (irq < 32)
 		return;
 
-	reg = bus_space_read_4(sc->sc_iot, sc->sc_d_ioh, GICD_ICFGR(irq));
+	icfgr = (irq >= ESPI_BASE) ? GICD_ICFGRE(irq) : GICD_ICFGR(irq);
+	reg = bus_space_read_4(sc->sc_iot, sc->sc_d_ioh, icfgr);
 	reg &= ~GICD_ICFGR_TRIG_MASK(irq);
 	if (type == IST_EDGE_RISING)
 		reg |= GICD_ICFGR_TRIG_EDGE(irq);
 	else
 		reg |= GICD_ICFGR_TRIG_LEVEL(irq);
-	bus_space_write_4(sc->sc_iot, sc->sc_d_ioh, GICD_ICFGR(irq), reg);
+	bus_space_write_4(sc->sc_iot, sc->sc_d_ioh, icfgr, reg);
+}
+
+/*
+ * SGIs, PPIs and SPIs have their handlers at their own number, the
+ * extended SPIs follow them.
+ */
+int
+agintc_irq_valid(struct agintc_softc *sc, int irq)
+{
+	if (irq >= ESPI_BASE)
+		return (irq < ESPI_BASE + sc->sc_nespi);
+	return (irq >= 0 && irq < sc->sc_nintr);
+}
+
+int
+agintc_handler_irq(struct agintc_softc *sc, int idx)
+{
+	if (idx >= sc->sc_nintr)
+		return (ESPI_BASE + idx - sc->sc_nintr);
+	return (idx);
+}
+
+struct intrq *
+agintc_intrq(struct agintc_softc *sc, int irq)
+{
+	if (irq >= ESPI_BASE)
+		return (&sc->sc_handler[sc->sc_nintr + irq - ESPI_BASE]);
+	return (&sc->sc_handler[irq]);
 }
 
 void
 agintc_calc_mask(void)
 {
 	struct agintc_softc	*sc = agintc_sc;
-	int			 irq;
+	int			 i;
 
-	for (irq = 0; irq < sc->sc_nintr; irq++)
-		agintc_calc_irq(sc, irq);
+	for (i = 0; i < sc->sc_nintr + sc->sc_nespi; i++)
+		agintc_calc_irq(sc, agintc_handler_irq(sc, i));
 }
 
 void
 agintc_calc_irq(struct agintc_softc *sc, int irq)
 {
-	struct cpu_info	*ci = sc->sc_handler[irq].iq_ci;
+	struct intrq	*iq = agintc_intrq(sc, irq);
+	struct cpu_info	*ci = iq->iq_ci;
 	struct intrhand	*ih;
 	int max = IPL_NONE;
 	int min = IPL_HIGH;
 	
-	TAILQ_FOREACH(ih, &sc->sc_handler[irq].iq_list, ih_list) {
+	TAILQ_FOREACH(ih, &iq->iq_list, ih_list) {
 		if (ih->ih_ipl > max)
 			max = ih->ih_ipl;
 
@@ -982,12 +1077,11 @@ agintc_calc_irq(struct agintc_softc *sc, int irq)
 	if (max == IPL_NONE)
 		min = IPL_NONE;
 
-	if (sc->sc_handler[irq].iq_irq_max == max &&
-	    sc->sc_handler[irq].iq_irq_min == min)
+	if (iq->iq_irq_max == max && iq->iq_irq_min == min)
 		return;
 
-	sc->sc_handler[irq].iq_irq_max = max;
-	sc->sc_handler[irq].iq_irq_min = min;
+	iq->iq_irq_max = max;
+	iq->iq_irq_min = min;
 
 #ifdef DEBUG_AGINTC
 	if (min != IPL_NONE)
@@ -1064,7 +1158,7 @@ agintc_route_irq(void *v, int enable, struct cpu_info *ci)
 
 	if (enable) {
 		agintc_set_priority(sc, ih->ih_irq,
-		    sc->sc_handler[ih->ih_irq].iq_irq_min);
+		    agintc_intrq(sc, ih->ih_irq)->iq_irq_min);
 		agintc_route(sc, ih->ih_irq, IRQ_ENABLE, ci);
 		agintc_intr_enable(sc, ih->ih_irq);
 	}
@@ -1074,7 +1168,10 @@ void
 agintc_route(struct agintc_softc *sc, int irq, int enable, struct cpu_info *ci)
 {
 	/* XXX does not yet support 'participating node' */
-	if (irq >= 32) {
+	if (irq >= ESPI_BASE) {
+		bus_space_write_8(sc->sc_iot, sc->sc_d_ioh,
+		    GICD_IROUTERE(irq), ci->ci_mpidr & MPIDR_AFF);
+	} else if (irq >= 32) {
 #ifdef DEBUG_AGINTC
 		printf("router %x irq %d val %016llx\n", GICD_IROUTER(irq),
 		    irq, ci->ci_mpidr & MPIDR_AFF);
@@ -1130,6 +1227,7 @@ agintc_irq_handler(void *frame)
 {
 	struct agintc_softc	*sc = agintc_sc;
 	struct intrhand		*ih;
+	struct intrq		*iq;
 	int			 irq, pri, s;
 
 	irq = agintc_iack();
@@ -1153,7 +1251,7 @@ agintc_irq_handler(void *frame)
 		return;
 	}
 
-	if ((irq >= sc->sc_nintr && irq < LPI_BASE) ||
+	if ((irq < LPI_BASE && !agintc_irq_valid(sc, irq)) ||
 	    irq >= LPI_BASE + sc->sc_nlpi) {
 		return;
 	}
@@ -1174,10 +1272,11 @@ agintc_irq_handler(void *frame)
 		return;
 	}
 
-	pri = sc->sc_handler[irq].iq_irq_max;
+	iq = agintc_intrq(sc, irq);
+	pri = iq->iq_irq_max;
 	s = agintc_splraise(pri);
 	intr_enable();
-	TAILQ_FOREACH(ih, &sc->sc_handler[irq].iq_list, ih_list) {
+	TAILQ_FOREACH(ih, &iq->iq_list, ih_list) {
 		agintc_run_handler(ih, frame, s);
 	}
 	intr_disable();
@@ -1197,11 +1296,16 @@ agintc_intr_establish_fdt(void *cookie, int *cell, int level,
 	/* 2nd cell contains the interrupt number */
 	irq = cell[1];
 
-	/* 1st cell contains type: 0 SPI (32-X), 1 PPI (16-31) */
+	/*
+	 * 1st cell contains type: 0 SPI (32-X), 1 PPI (16-31),
+	 * 2 extended SPI (4096-X)
+	 */
 	if (cell[0] == 0)
 		irq += SPI_BASE;
 	else if (cell[0] == 1)
 		irq += PPI_BASE;
+	else if (cell[0] == 2)
+		irq += ESPI_BASE;
 	else
 		panic("%s: bogus interrupt type", sc->sc_sbus.sc_dev.dv_xname);
 
@@ -1220,9 +1324,10 @@ agintc_intr_establish(int irqno, int type, int level, struct cpu_info *ci,
 {
 	struct agintc_softc	*sc = agintc_sc;
 	struct intrhand		*ih;
+	struct intrq		*iq;
 	u_long			 psw;
 
-	if (irqno < 0 || (irqno >= sc->sc_nintr && irqno < LPI_BASE) ||
+	if ((irqno < LPI_BASE && !agintc_irq_valid(sc, irqno)) ||
 	    irqno >= LPI_BASE + sc->sc_nlpi)
 		panic("agintc_intr_establish: bogus irqnumber %d: %s",
 		    irqno, name);
@@ -1243,14 +1348,14 @@ agintc_intr_establish(int irqno, int type, int level, struct cpu_info *ci,
 	psw = intr_disable();
 
 	if (irqno < LPI_BASE) {
-		if (!TAILQ_EMPTY(&sc->sc_handler[irqno].iq_list) &&
-		    sc->sc_handler[irqno].iq_ci != ci) {
+		iq = agintc_intrq(sc, irqno);
+		if (!TAILQ_EMPTY(&iq->iq_list) && iq->iq_ci != ci) {
 			intr_restore(psw);
 			free(ih, M_DEVBUF, sizeof *ih);
 			return NULL;
 		}
-		TAILQ_INSERT_TAIL(&sc->sc_handler[irqno].iq_list, ih, ih_list);
-		sc->sc_handler[irqno].iq_ci = ci;
+		TAILQ_INSERT_TAIL(&iq->iq_list, ih, ih_list);
+		iq->iq_ci = ci;
 	}
 
 	if (name != NULL)
@@ -1292,7 +1397,7 @@ agintc_intr_disestablish(void *cookie)
 	psw = intr_disable();
 
 	if (irqno < LPI_BASE) {
-		TAILQ_REMOVE(&sc->sc_handler[irqno].iq_list, ih, ih_list);
+		TAILQ_REMOVE(&agintc_intrq(sc, irqno)->iq_list, ih, ih_list);
 		agintc_calc_irq(sc, irqno);
 
 		/* In case this is an MBI, free it */
