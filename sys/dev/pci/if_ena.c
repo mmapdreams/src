@@ -886,6 +886,7 @@ again:
 		eq->eq_intr = vec;
 		eq->eq_tx_ring_size = sc->sc_tx_ring_size;
 		eq->eq_rx_ring_size = sc->sc_rx_ring_size;
+		mtx_init(&eq->eq_tx_mtx, IPL_NET);
 		mtx_init(&eq->eq_rx_mtx, IPL_NET);
 		ml_init(&eq->eq_rx_held);
 		timeout_set(&eq->eq_rx_refill, ena_rx_refill, eq);
@@ -2314,8 +2315,25 @@ ena_start(struct ifqueue *ifq)
 		 */
 		if (!ena_com_sq_have_enough_space(eq->eq_tx_sq,
 		    eq->eq_sc->sc_tx_max_bufs + 2)) {
+			/*
+			 * The ring can be full of packets the device has
+			 * completed while the interrupt that reaps them is
+			 * late.  Take them here rather than stop the queue.
+			 */
+			if (ena_txeof(eq) > 0)
+				continue;
+
+			/*
+			 * A completion the interrupt reaped since then found
+			 * the queue running and did not restart it, so look
+			 * again once the queue is marked as stopped.
+			 */
 			ifq_set_oactive(ifq);
-			break;
+			if (!ena_com_sq_have_enough_space(eq->eq_tx_sq,
+			    eq->eq_sc->sc_tx_max_bufs + 2))
+				break;
+			ifq_clr_oactive(ifq);
+			continue;
 		}
 
 		m = ifq_dequeue(ifq);
@@ -2346,14 +2364,19 @@ ena_start(struct ifqueue *ifq)
 	}
 }
 
+/*
+ * Reap TX completions.  The queue's interrupt handler does this, and so
+ * does ena_start() when it finds the ring full; eq_tx_mtx keeps the two
+ * from reaping at once.
+ */
 int
 ena_txeof(struct ena_queue *eq)
 {
 	struct ena_softc *sc = eq->eq_sc;
-	struct ifqueue *ifq = eq->eq_ifq;
 	unsigned int done = 0;
 	int budget = ENA_TX_CLEANUP_BUDGET;
 
+	mtx_enter(&eq->eq_tx_mtx);
 	for (;;) {
 		struct ena_tx_buf *tb;
 		uint16_t req_id;
@@ -2402,12 +2425,9 @@ ena_txeof(struct ena_queue *eq)
 		done++;
 	}
 
-	if (done > 0) {
-		/* Feed the IO-progress watchdog (ena_tick). */
-		eq->eq_tx_completions += done;
-		if (ifq_is_oactive(ifq))
-			ifq_restart(ifq);
-	}
+	/* Feed the IO-progress watchdog (ena_tick). */
+	eq->eq_tx_completions += done;
+	mtx_leave(&eq->eq_tx_mtx);
 
 	return (done);
 }
@@ -2434,6 +2454,8 @@ ena_intr_queue(void *arg)
 	for (pass = 0; pass < ENA_CLEANUP_PASSES; pass++) {
 		rx = ena_rxeof(eq);
 		tx = ena_txeof(eq);
+		if (tx > 0 && ifq_is_oactive(eq->eq_ifq))
+			ifq_restart(eq->eq_ifq);
 		work |= rx | tx;
 		if (rx < ENA_RX_CLEANUP_BUDGET && tx < ENA_TX_CLEANUP_BUDGET)
 			break;

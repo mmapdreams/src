@@ -46,7 +46,7 @@ struct ena_queue {
 	char eq_intrname[16];
 	unsigned int eq_tx_ring_size, eq_rx_ring_size;
 	struct timeout eq_rx_refill;
-	struct mutex eq_rx_mtx;
+	struct mutex eq_tx_mtx, eq_rx_mtx;
 	struct mbuf_list eq_rx_held;
 };
 struct ena_softc {

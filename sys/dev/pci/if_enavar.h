@@ -140,6 +140,7 @@ struct ena_queue {
 	uint8_t			*eq_tx_push_buf;	/* LLQ header copy */
 	unsigned int		 eq_tx_prod;	/* next req_id to use */
 	unsigned int		 eq_tx_cons;	/* next completion to reap */
+	struct mutex		 eq_tx_mtx;	/* completion reaping */
 
 	/* IO-progress watchdog state (ena_tick); see ENA_TX_STALL_TICKS. */
 	uint64_t		 eq_tx_completions; /* reaped, monotonic */

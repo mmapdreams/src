@@ -103,6 +103,7 @@ struct ena_queue {
 	uint64_t eq_tx_completions, eq_tx_stall_last;
 	uint64_t eq_kst_tx_packets, eq_kst_tx_bytes, eq_kst_tx_errors;
 	uint64_t eq_kst_tx_doorbells;
+	int eq_tx_mtx;
 };
 
 static struct ena_softc sc;
@@ -112,6 +113,10 @@ static struct ena_com_io_sq sq;
 static struct ena_com_io_cq cq;
 static int mbufs, messages, meta_descs, defrags, defrag_fails;
 static int rx_pending, rx_passes;
+static int lock_errors, stop_hook;
+struct ena_queue;
+int ena_txeof(struct ena_queue *);
+int ena_intr_queue(void *);
 
 /* Not static: the driver under test may not call these two. */
 int
@@ -262,10 +267,43 @@ ifq_purge(struct ifqueue *q)
 		m_freem(q->ifq_pkt[q->ifq_head++]);
 }
 
+/* The lock on completion reaping: never taken twice, never left open. */
+static void
+mtx_enter(int *mtx)
+{
+	if ((*mtx)++ != 0)
+		lock_errors++;
+}
+
+static void
+mtx_leave(int *mtx)
+{
+	if (--(*mtx) != 0)
+		lock_errors++;
+}
+
+/*
+ * With stop_hook set, the device completes everything in flight and its
+ * interrupt runs just before the queue is marked as stopped.
+ */
+static void complete(unsigned int);
+static unsigned int inflight(void);
+
 static void
 ifq_set_oactive(struct ifqueue *q)
 {
+	if (stop_hook) {
+		stop_hook = 0;
+		complete(inflight());
+		ena_intr_queue(q->ifq_softc);
+	}
 	q->ifq_oactive = 1;
+}
+
+static void
+ifq_clr_oactive(struct ifqueue *q)
+{
+	q->ifq_oactive = 0;
 }
 
 static unsigned int
@@ -274,9 +312,12 @@ ifq_is_oactive(struct ifqueue *q)
 	return q->ifq_oactive;
 }
 
+/* Restarting runs ena_start(), which may reap: not with the lock held. */
 static void
 ifq_restart(struct ifqueue *q)
 {
+	if (((struct ena_queue *)q->ifq_softc)->eq_tx_mtx != 0)
+		lock_errors++;
 	q->ifq_oactive = 0;
 }
 
@@ -393,6 +434,7 @@ setup(unsigned int max_bufs, uint32_t max_mtu)
 	memset(&sq, 0, sizeof(sq));
 	memset(&cq, 0, sizeof(cq));
 	mbufs = messages = defrags = defrag_fails = rx_pending = rx_passes = 0;
+	lock_errors = stop_hook = 0;
 	meta_descs = 1;
 	sc.sc_up = 1;
 	sc.sc_reset_tq = &sc;
@@ -554,6 +596,51 @@ run_burst(const char *name, int packets, int with_meta, int rx)
 	return result(name, ok);
 }
 
+/*
+ * A full ring whose packets the device has completed, with no interrupt
+ * yet: the next start reaps them itself and the queue does not stay
+ * stopped.
+ */
+static int
+run_reap(void)
+{
+	unsigned int sent, queued;
+	bool ok;
+
+	setup(ENA_PKT_MAX_BUFS, 9001);
+	xmit(RING / 2 + 64, 1, 100);
+	sent = inflight();
+	queued = ifq.ifq_tail - ifq.ifq_head;
+	ok = ifq.ifq_oactive && queued > 0 && queued < sent;
+	ifq.ifq_oactive = 0;
+	complete(sent);
+	ena_start(&ifq);
+	ok = ok && !ifq.ifq_oactive && ifq.ifq_head == ifq.ifq_tail &&
+	    cq.head > 0 && eq.eq_tx_completions == cq.head &&
+	    inflight() == sent - cq.head + queued && consistent() &&
+	    lock_errors == 0 && cq.unmasks == 0;
+	return result("full ring already completed, start reaps", ok);
+}
+
+/*
+ * The interrupt reaps the whole ring between the last look at it and the
+ * queue being marked as stopped.  No completion is left to restart the
+ * queue, so start must notice by itself.
+ */
+static int
+run_stop_race(void)
+{
+	bool ok;
+
+	setup(ENA_PKT_MAX_BUFS, 9001);
+	stop_hook = 1;
+	xmit(RING / 2 + 64, 1, 100);
+	ok = stop_hook == 0 && !ifq.ifq_oactive &&
+	    ifq.ifq_head == ifq.ifq_tail && inflight() > 0 &&
+	    inflight() < RING / 2 && consistent() && lock_errors == 0;
+	return result("ring reaped while the queue was being stopped", ok);
+}
+
 /* The vector is rearmed with the intervals negotiated with the device. */
 static int
 run_rearm(const char *name, unsigned int rx, unsigned int tx)
@@ -649,6 +736,8 @@ main(void)
 	    0, 0);
 	failed += run_burst("600 RX buffers, one interrupt", 0, 1, 600);
 	failed += run_bounded();
+	failed += run_reap();
+	failed += run_stop_race();
 	failed += run_rearm("rearm with the negotiated intervals", 5, 16);
 	failed += run_rearm("rearm without interrupt moderation", 0, 0);
 	failed += run_chain("chain at the device limit", 4, 4, 0, 0);
@@ -658,6 +747,6 @@ main(void)
 	failed += run_mtu("frame at the largest MTU", ENA_PKT_MAX_BUFS, 9216,
 	    5);
 	failed += run_mtu("frame at the largest MTU, one buffer", 1, 9216, 5);
-	printf("failed=%d cases=18\n", failed);
+	printf("failed=%d cases=20\n", failed);
 	return failed != 0;
 }

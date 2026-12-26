@@ -82,6 +82,9 @@ reset is requested and the ring accounting stays intact.
 One interrupt must leave nothing in either completion queue, within a
 bounded number of passes.
 The vector must be rearmed with the intervals negotiated with the device.
+A full ring the device has already completed must be reaped by the next
+start instead of stopping the queue, and a ring the interrupt empties
+while the queue is being stopped must not leave it stopped.
 A packet must not take more data buffers than the device accepts, and
 the queue stops only when such a packet may no longer fit.
 A frame of the largest MTU the device advertises, VLAN tag included,
