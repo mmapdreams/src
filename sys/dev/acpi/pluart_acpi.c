@@ -30,8 +30,6 @@
 #include <dev/ic/pluartvar.h>
 #include <dev/cons.h>
 
-extern bus_space_handle_t pluartconsioh;
-
 struct pluart_acpi_softc {
 	struct pluart_softc sc;
 	struct acpi_softc *sc_acpi;
@@ -49,12 +47,6 @@ const struct cfattach pluart_acpi_ca = {
 
 const char *pluart_hids[] = {
 	"ARMH0011",
-	/*
-	 * The PL061 GPIO controller's HID.  Amazon EC2 arm64 instances
-	 * present the device that pluart(4) attaches as their console
-	 * under it.
-	 */
-	"ARMH0061",
 	NULL
 };
 
@@ -76,7 +68,6 @@ pluart_acpi_attach(struct device *parent, struct device *self, void *aux)
 {
 	struct pluart_acpi_softc *sc = (struct pluart_acpi_softc *)self;
 	struct acpi_attach_args *aaa = aux;
-	int console;
 
 	sc->sc_acpi = (struct acpi_softc *)parent;
 	sc->sc_node = aaa->aaa_node;
@@ -102,27 +93,7 @@ pluart_acpi_attach(struct device *parent, struct device *self, void *aux)
 
 	sc->sc.sc_hwflags |= COM_HW_SBSA;
 
-	console = pluart_acpi_is_console(sc);
-	if (!console && pluartconsioh == 0 && sc->sc.sc_dev.dv_unit == 0 &&
-	    (strcmp(aaa->aaa_dev, "ARMH0061") == 0 ||
-	    (aaa->aaa_cdev != NULL &&
-	    strcmp(aaa->aaa_cdev, "ARMH0061") == 0))) {
-		/*
-		 * No serial console was set up by the early console code.
-		 * This happens on AWS Graviton (ACPI boot), where the SPCR
-		 * console UART has no ACPI namespace device, so /dev/console
-		 * would have no backing device and init(8) cannot start.
-		 * Claim this UART (unit 0) as the console.  Only the device
-		 * matched through the HID EC2 uses may do so: an ARMH0011
-		 * UART must not take the console from a framebuffer or
-		 * from com(4).
-		 */
-		if (pluartcnattach(sc->sc.sc_iot, sc->sc_addr, B115200,
-		    TTYDEF_CFLAG) == 0)
-			console = 1;
-	}
-
-	pluart_attach_common(&sc->sc, console);
+	pluart_attach_common(&sc->sc, pluart_acpi_is_console(sc));
 }
 
 int
