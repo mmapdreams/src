@@ -66,11 +66,12 @@ struct ena_com_tx_ctx {
 	void *push_header;
 	uint16_t num_bufs, req_id, header_len;
 };
-struct ena_eth_io_intr_reg { int unused; };
+struct ena_eth_io_intr_reg { uint32_t rx_delay, tx_delay; bool unmask; };
 struct ena_com_io_sq { uint16_t tail, next_to_comp, most_bufs; };
 struct ena_com_io_cq {
 	int id[2 * RING];	/* a negative one is a corrupted descriptor */
 	unsigned int head, count, unmasks;
+	struct ena_eth_io_intr_reg reg;	/* as last written */
 };
 
 struct ena_tx_buf {
@@ -83,7 +84,7 @@ struct ena_rx_buf { bus_dmamap_t erx_map; };
 struct ena_softc {
 	void *sc_dmat, *sc_reset_tq;
 	int sc_up, sc_dev_quiesced, sc_reset_task;
-	unsigned int sc_tx_max_bufs;
+	unsigned int sc_tx_max_bufs, sc_rx_intr_delay, sc_tx_intr_delay;
 	uint32_t sc_max_mtu;
 };
 struct ena_queue {
@@ -353,17 +354,16 @@ static void
 ena_com_update_intr_reg(struct ena_eth_io_intr_reg *reg, uint32_t rx_delay,
     uint32_t tx_delay, bool unmask, bool no_moderation)
 {
-	(void)reg;
-	(void)rx_delay;
-	(void)tx_delay;
-	(void)unmask;
+	reg->rx_delay = rx_delay;
+	reg->tx_delay = tx_delay;
+	reg->unmask = unmask;
 	(void)no_moderation;
 }
 
 static void
 ena_com_unmask_intr(struct ena_com_io_cq *c, struct ena_eth_io_intr_reg *reg)
 {
-	(void)reg;
+	c->reg = *reg;
 	c->unmasks++;
 }
 
@@ -554,6 +554,23 @@ run_burst(const char *name, int packets, int with_meta, int rx)
 	return result(name, ok);
 }
 
+/* The vector is rearmed with the intervals negotiated with the device. */
+static int
+run_rearm(const char *name, unsigned int rx, unsigned int tx)
+{
+	bool ok;
+
+	setup(ENA_PKT_MAX_BUFS, 9001);
+	sc.sc_rx_intr_delay = rx;
+	sc.sc_tx_intr_delay = tx;
+	xmit(4, 1, 100);
+	complete(inflight());
+	ena_intr_queue(&eq);
+	ok = cq.unmasks == 1 && cq.reg.unmask && cq.reg.rx_delay == rx &&
+	    cq.reg.tx_delay == tx;
+	return result(name, ok);
+}
+
 /* Completions that never stop arriving must not keep the handler. */
 static int
 run_bounded(void)
@@ -632,6 +649,8 @@ main(void)
 	    0, 0);
 	failed += run_burst("600 RX buffers, one interrupt", 0, 1, 600);
 	failed += run_bounded();
+	failed += run_rearm("rearm with the negotiated intervals", 5, 16);
+	failed += run_rearm("rearm without interrupt moderation", 0, 0);
 	failed += run_chain("chain at the device limit", 4, 4, 0, 0);
 	failed += run_chain("chain longer than the device limit", 4, 10, 0, 1);
 	failed += run_chain("chain too long, m_defrag fails", 4, 10, 1, 0);
@@ -639,6 +658,6 @@ main(void)
 	failed += run_mtu("frame at the largest MTU", ENA_PKT_MAX_BUFS, 9216,
 	    5);
 	failed += run_mtu("frame at the largest MTU, one buffer", 1, 9216, 5);
-	printf("failed=%d cases=16\n", failed);
+	printf("failed=%d cases=18\n", failed);
 	return failed != 0;
 }

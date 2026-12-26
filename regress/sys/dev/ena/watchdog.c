@@ -8,6 +8,8 @@
 #define SEC_TO_NSEC(n) ((uint64_t)(n) * 1000000000ULL)
 #define ENA_DEVNAME(sc) "ena-test"
 #define ENA_TX_STALL_TICKS 6
+#define ENA_RX_INTR_USECS 20
+#define ENA_TX_INTR_USECS 64
 #define MSEC_TO_NSEC(n) ((uint64_t)(n) * 1000000ULL)
 #define ENA_HW_HINTS_NO_TIMEOUT 0xFFFF
 enum {
@@ -18,6 +20,7 @@ enum {
 };
 struct ena_com_dev {
 	bool admin_dead;
+	uint16_t intr_delay_resolution;
 };
 struct ena_queue {
 	unsigned int eq_tx_prod, eq_tx_cons, eq_tx_stall_ticks;
@@ -28,6 +31,7 @@ struct ena_softc {
 	struct ena_queue *sc_queues;
 	unsigned int sc_nqueues;
 	int sc_admin_initialized, sc_up, sc_recover, sc_reset_task, sc_tick;
+	unsigned int sc_rx_intr_delay, sc_tx_intr_delay;
 	void *sc_reset_tq;
 	uint64_t sc_keep_alive_ts, sc_keep_alive_timeout;
 };
@@ -44,6 +48,10 @@ static uint32_t enabled_groups;
 static uint64_t fake_time;
 static unsigned int resets, timer_arms;
 static int ena_aenq_handlers;
+/* Interrupt moderation: offered or not, its unit, the query's answer. */
+static bool moder_offered;
+static uint16_t moder_resolution;
+static int moder_rc;
 
 static int
 ena_com_validate_version(struct ena_com_dev *d)
@@ -100,6 +108,24 @@ ena_com_get_dev_attr_feat(
 	(void)d;
 	*feat = offered;
 	return 0;
+}
+
+/* As the HAL: a device without the feature is not an error. */
+static int
+ena_com_init_interrupt_moderation(struct ena_com_dev *d)
+{
+	if (moder_rc != 0)
+		return moder_rc;
+	if (moder_offered)
+		d->intr_delay_resolution = moder_resolution;
+	return 0;
+}
+
+static bool
+ena_com_interrupt_moderation_supported(struct ena_com_dev *d)
+{
+	(void)d;
+	return moder_offered;
 }
 
 static int
@@ -247,6 +273,31 @@ run_reinit(void)
 	return bad;
 }
 
+/*
+ * The intervals between interrupts are the driver's, counted in the unit
+ * the device reports, and none for a device without interrupt moderation.
+ */
+static int
+run_moder(const char *name, bool offered, uint16_t resolution, int rc,
+    unsigned int rx, unsigned int tx)
+{
+	struct ena_com_dev_get_features_ctx feat;
+	int bad;
+
+	offer(false, 0);
+	moder_offered = offered;
+	moder_resolution = resolution;
+	moder_rc = rc;
+	bad = ena_admin_init(&sc, &feat) != 0 || sc.sc_rx_intr_delay != rx ||
+	    sc.sc_tx_intr_delay != tx;
+	moder_offered = false;
+	moder_rc = 0;
+	printf("%s: %s rx=%u tx=%u expected=%u,%u\n", name,
+	    bad ? "FAIL" : "PASS", sc.sc_rx_intr_delay, sc.sc_tx_intr_delay,
+	    rx, tx);
+	return bad;
+}
+
 /* An admin command timed out while the datapath runs on. */
 static int
 run_admin_dead(void)
@@ -298,6 +349,17 @@ main(void)
 	failed += run_case(
 	    "TX watchdog with keep-alive group absent", false, 0, 100, true, 1);
 	failed += run_admin_dead();
-	printf("failed=%d cases=18\n", failed);
+	dev.admin_dead = false;
+	failed += run_moder("interrupt intervals, 1us units", true, 1, 0, 20,
+	    64);
+	failed += run_moder("interrupt intervals, 4us units", true, 4, 0, 5,
+	    16);
+	failed += run_moder("interrupt intervals, units too coarse", true,
+	    100, 0, 0, 0);
+	failed += run_moder("interrupt intervals, query fails", true, 1, -1,
+	    0, 0);
+	failed += run_moder("no interrupt moderation after a reset", false, 0,
+	    0, 0, 0);
+	printf("failed=%d cases=23\n", failed);
 	return failed != 0;
 }

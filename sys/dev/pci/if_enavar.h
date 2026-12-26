@@ -70,6 +70,14 @@
 #define ENA_CLEANUP_PASSES	(ENA_DEFAULT_TX_DESC / ENA_TX_CLEANUP_BUDGET)
 
 /*
+ * Least time between two interrupts of a queue, in microseconds, for RX and
+ * for TX completions.  The device spaces a queue's interrupts by it and does
+ * not hold back the first one.
+ */
+#define ENA_RX_INTR_USECS	20
+#define ENA_TX_INTR_USECS	64
+
+/*
  * IO-progress watchdog: consecutive 1Hz ena_tick() passes a TX ring may
  * have descriptors posted but reap zero completions before the queue is
  * declared wedged and reset.  Mirrors the keep-alive AENQ's 6s slack; the
@@ -214,6 +222,8 @@ struct ena_softc {
 	unsigned int		 sc_tx_ring_size;
 	unsigned int		 sc_rx_ring_size;
 	unsigned int		 sc_tx_max_bufs; /* bufs per TX packet */
+	unsigned int		 sc_rx_intr_delay; /* device units, or 0 */
+	unsigned int		 sc_tx_intr_delay;
 	uint32_t		 sc_max_mtu;
 	uint32_t		 sc_tx_offload_cap;
 	uint8_t			 sc_dev_enaddr[ETHER_ADDR_LEN]; /* device's */
