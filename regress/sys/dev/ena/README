@@ -63,3 +63,19 @@ set while down is programmed by the next bring-up.
 	sh regress/sys/dev/ena/config.sh sys/dev/pci/if_ena.c
 
 The model creates no queues and moves no packets.
+ENA transmit regression
+
+tx.sh compiles ena_queue_alloc(), ena_encap(), ena_start(), ena_txeof()
+and ena_intr_queue() from the driver against a model of one TX ring: a
+submission queue that counts descriptors, a completion queue the test
+writes, DMA maps that enforce their size and segment limits, and mbufs
+that are only lengths.
+
+A completion naming no packet in flight (repeated, for a slot never
+used, out of range or corrupted) must not be reaped: it is counted, one
+reset is requested and the ring accounting stays intact.
+
+	sh regress/sys/dev/ena/tx.sh sys/dev/pci/if_ena.c
+
+The model has host placement only (no LLQ push); it does not parse
+descriptors and raises no interrupts of its own.

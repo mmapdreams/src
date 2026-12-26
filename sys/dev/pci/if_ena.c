@@ -2329,8 +2329,26 @@ ena_txeof(struct ena_queue *eq)
 			break;
 
 		rc = ena_com_tx_comp_req_id_get(eq->eq_tx_cq, &req_id);
-		if (rc != 0)
+		if (rc == ENA_COM_TRY_AGAIN)
 			break;
+
+		/*
+		 * Only a packet in flight can complete.  Reaping anything
+		 * else frees an id twice and acknowledges descriptors that
+		 * were never posted, so leave the ring alone and reset.
+		 */
+		if (rc != 0 || eq->eq_tx_buf[req_id].etx_mbuf == NULL) {
+			eq->eq_kst_tx_errors++;
+			if (sc->sc_reset_tq != NULL &&
+			    task_add(sc->sc_reset_tq, &sc->sc_reset_task)) {
+				printf("%s: TX queue %u %s %d, resetting\n",
+				    ENA_DEVNAME(sc), eq->eq_idx, rc != 0 ?
+				    "completion error" :
+				    "completion for empty slot",
+				    rc != 0 ? rc : req_id);
+			}
+			break;
+		}
 
 		tb = &eq->eq_tx_buf[req_id];
 
