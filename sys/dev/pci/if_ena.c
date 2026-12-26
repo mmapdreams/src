@@ -126,14 +126,29 @@ ena_dev_name(void *arg)
  * timeouts into tight spins, so delay() stays for them.  Sub-millisecond
  * waits stay busy too: the backoff starts at 100us to catch a prompt
  * completion, and a tick is far coarser than that.
+ *
+ * The system clock stands still during autoconfiguration and after a panic,
+ * so the time spent in delay() there is counted here: ena_poll_nsec() is the
+ * clock the HAL's poll deadlines run on, and without this they never expire.
  */
+uint64_t ena_delayed_nsec;
+
 void
 ena_sleep_us(unsigned int us)
 {
-	if (cold || panicstr || us < 1000)
+	if (cold || panicstr) {
+		delay(us);
+		ena_delayed_nsec += USEC_TO_NSEC(us);
+	} else if (us < 1000)
 		delay(us);
 	else
 		tsleep_nsec(&nowake, PWAIT, "enaslp", USEC_TO_NSEC(us));
+}
+
+uint64_t
+ena_poll_nsec(void)
+{
+	return (getnsecuptime() + ena_delayed_nsec);
 }
 
 /* autoconf */

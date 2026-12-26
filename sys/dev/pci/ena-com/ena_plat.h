@@ -221,14 +221,14 @@ typedef uint64_t ena_time_high_res_t;
 typedef struct ifnet ena_netdev;
 
 #define ENA_GET_SYSTEM_TIMEOUT(timeout_us)				\
-	(getnsecuptime() + (uint64_t)(timeout_us) * 1000)
+	(ena_poll_nsec() + (uint64_t)(timeout_us) * 1000)
 #define ENA_TIME_EXPIRE(timeout)					\
-	((int64_t)((timeout) - getnsecuptime()) < 0)
-#define ENA_GET_SYSTEM_TIME_HIGH_RES()	(getnsecuptime())
+	((int64_t)((timeout) - ena_poll_nsec()) < 0)
+#define ENA_GET_SYSTEM_TIME_HIGH_RES()	(ena_poll_nsec())
 #define ENA_GET_SYSTEM_TIMEOUT_HIGH_RES(current_time, timeout_us)	\
 	((current_time) + (uint64_t)(timeout_us) * 1000)
 #define ENA_TIME_EXPIRE_HIGH_RES(timeout)				\
-	((int64_t)((timeout) - getnsecuptime()) < 0)
+	((int64_t)((timeout) - ena_poll_nsec()) < 0)
 #define ENA_TIME_INIT_HIGH_RES()	(0)
 #define ENA_TIME_COMPARE_HIGH_RES(time1, time2)				\
 	((time1) < (time2) ? -1 : ((time1) > (time2) ? 1 : 0))
@@ -323,6 +323,7 @@ int	ena_dma_alloc(void *dmadev, bus_size_t size, ena_mem_handle_t *dma,
 void	ena_dma_free(void *dmadev, bus_size_t size, ena_mem_handle_t *dma);
 void	ena_rss_key_fill(void *key, size_t size);
 void	ena_sleep_us(unsigned int us);
+uint64_t ena_poll_nsec(void);
 
 static inline uint32_t
 ena_reg_read32(struct ena_bus *bus, bus_size_t offset)
