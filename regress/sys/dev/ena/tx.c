@@ -603,6 +603,19 @@ run_reserve(unsigned int max_bufs)
 	return result("ring space reserved for the device limit", ok);
 }
 
+/* The longest frame the interface can be set to send, VLAN tag included. */
+static int
+run_mtu(const char *name, unsigned int max_bufs, uint32_t max_mtu, int nm)
+{
+	bool ok;
+
+	setup(max_bufs, max_mtu);
+	xmit(1, nm, max_mtu + ETHER_HDR_LEN + ETHER_VLAN_ENCAP_LEN);
+	ok = consistent() && inflight() == 1 && ifq.ifq_errors == 0 &&
+	    eq.eq_kst_tx_errors == 0 && sq.most_bufs <= max_bufs;
+	return result(name, ok);
+}
+
 int
 main(void)
 {
@@ -623,6 +636,9 @@ main(void)
 	failed += run_chain("chain longer than the device limit", 4, 10, 0, 1);
 	failed += run_chain("chain too long, m_defrag fails", 4, 10, 1, 0);
 	failed += run_reserve(4);
-	printf("failed=%d cases=14\n", failed);
+	failed += run_mtu("frame at the largest MTU", ENA_PKT_MAX_BUFS, 9216,
+	    5);
+	failed += run_mtu("frame at the largest MTU, one buffer", 1, 9216, 5);
+	printf("failed=%d cases=16\n", failed);
 	return failed != 0;
 }
