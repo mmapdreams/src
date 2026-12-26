@@ -2230,9 +2230,14 @@ agintc_intr_disestablish_msi(void *cookie)
 	struct agintc_lpi_info *li = *(void **)cookie;
 	struct agintc_msi_device *md;
 
+	/*
+	 * Invalidate the cached configuration while the event is still
+	 * mapped: INV for an event that has been discarded is a command
+	 * error, and an ITS may stop processing commands on one.
+	 */
 	agintc_intr_disestablish(li->li_ih);
-	agintc_msi_discard(li);
 	agintc_msi_inv(li);
+	agintc_msi_discard(li);
 
 	md = agintc_msi_find_device(li->li_msic, li->li_deviceid);
 	if (md != NULL)
