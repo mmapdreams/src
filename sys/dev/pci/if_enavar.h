@@ -113,7 +113,7 @@ struct ena_softc;
 
 /*
  * A queue == one TX ring + one RX ring sharing one MSI-X vector, mirroring
- * the device's IO queue-pair model.  v1 uses a single queue.
+ * the device's IO queue-pair model.
  */
 struct ena_queue {
 	struct ena_softc	*eq_sc;
@@ -166,7 +166,7 @@ struct ena_queue {
 	/*
 	 * Per-queue kstat counters.  Monotonic for the life of the
 	 * device: created in ena_attach, destroyed in ena_detach, and
-	 * deliberately NOT reset by ena_up/ena_stop (unlike eq_tx_completions
+	 * deliberately NOT reset by ena_init/ena_stop (unlike eq_tx_completions
 	 * above), so a device reset is observable via eq_kst_resets rather
 	 * than zeroing the very counter that records it.
 	 */

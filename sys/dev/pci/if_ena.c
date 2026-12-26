@@ -49,14 +49,18 @@
 /*
  * Driver for the Amazon Elastic Network Adapter (ENA), the paravirtual NIC
  * found on AWS EC2 "Nitro" instances.  The device-independent ena-com HAL
- * (sys/dev/pci/ena-com/) is imported verbatim from upstream; this file is the
- * OpenBSD-native glue (autoconf, PCI/MSI-X, bus_dma, ifnet datapath) over it.
+ * (sys/dev/pci/ena-com/) is Amazon's, with one local change: the teardown of
+ * an IO queue reports whether the device acknowledged it and keeps the
+ * queue's rings when it did not.  This file is the OpenBSD-native glue
+ * (autoconf, PCI/MSI-X, bus_dma, ifnet datapath) over it.
  *
- * v1 scope: single IO queue, host-memory TX placement (no LLQ).  RX csum
- * results from the device are honoured, and TX IPv4/TCP/UDP checksum
- * offload is advertised when the device reports the capability (the L3/L4
- * metadata descriptor is built per packet in ena_tx_csum()).  Multiqueue/
- * RSS, TSO, LLQ and KSTAT are intentionally staged for follow-up work.
+ * One TX and one RX queue per CPU, as far as the device and its MSI-X
+ * vectors allow, with RSS spreading RX across them.  TX descriptors go
+ * through the Low Latency Queue in device memory where the device offers
+ * one, otherwise through host memory.  RX checksum results from the device
+ * are honoured, TX IPv4/TCP/UDP checksum offload is advertised when the
+ * device reports the capability, and RX TCP segments can be coalesced in
+ * software (LRO).  There is no TSO.
  */
 
 #include "bpfilter.h"
@@ -334,7 +338,7 @@ ena_aenq_keep_alive(void *data, struct ena_admin_aenq_entry *aenq_e)
 static void
 ena_aenq_default(void *data, struct ena_admin_aenq_entry *aenq_e)
 {
-	/* Notifications / warnings: nothing actionable in v1. */
+	/* Notifications and warnings: nothing to act on. */
 }
 
 static struct ena_aenq_handlers ena_aenq_handlers = {
@@ -807,7 +811,7 @@ ena_admin_init(struct ena_softc *sc, struct ena_com_dev_get_features_ctx *feat)
 
 /*
  * MSI-X: vector 0 == admin/AENQ, vectors 1..N == IO queues distributed over
- * CPUs by intrmap.  v1 binds a single IO queue.
+ * CPUs by intrmap.
  */
 int
 ena_setup_interrupts(struct ena_softc *sc, struct pci_attach_args *pa)
@@ -1139,8 +1143,7 @@ ena_setup_ifp(struct ena_softc *sc, uint8_t *mac)
 	 * Software LRO (RX TCP coalescing).  The host-side coalescer in
 	 * tcp_softlro_glue() does the work; ena_rxeof() feeds TCP segments
 	 * to it when the IFXF_LRO flag is set.  Advertise the capability
-	 * only; leave the flag off by default (toggled via ifconfig tcplro),
-	 * matching ix(4)/ixl(4).
+	 * only; the flag is off by default and toggled via ifconfig tcplro.
 	 */
 	ifp->if_capabilities |= IFCAP_LRO;
 #endif
@@ -2030,9 +2033,9 @@ fault:
  * the L4 header directly follows the IP header (no IPv4 options, no IPv6
  * extension headers) and the frame is not bridged; in that case the L4
  * pseudo-header checksum has already been seeded into the packet, so the
- * device only completes it ("partial" L4 mode, l4_csum_partial = 1).  When
- * the headers cannot be parsed we leave meta_valid clear so the packet is
- * sent without offload rather than corrupted.
+ * device only completes it ("partial" L4 mode, l4_csum_partial = 1).  The
+ * metadata is filled in for every packet, offload or not; when the L4 header
+ * cannot be parsed only the L4 offload is left off.
  */
 void
 ena_tx_csum(struct ena_com_tx_ctx *tx_ctx, struct mbuf *m)
@@ -2470,8 +2473,8 @@ ena_tick(void *arg)
 
 	/*
 	 * IO-progress watchdog.  The keep-alive above rides the admin vector,
-	 * which keeps answering while an IO queue is wedged (see
-	 * ena_io_stall_analysis.md), so it cannot see a stalled ring.  Watch
+	 * which keeps answering while an IO queue is wedged, so it cannot
+	 * see a stalled ring.  Watch
 	 * TX completions instead: TX and RX share one IO MSI-X vector, so a
 	 * wedged queue stops reaping TX completions while descriptors are
 	 * still posted.  RX is not a usable signal here -- an idle RX ring
@@ -2673,10 +2676,11 @@ fail:
  *
  * Each IO queue exports two kstats, "ena-txq" and "ena-rxq", keyed by the
  * queue index.  The counters live in struct ena_queue (eq_kst_*) and are
- * bumped lock-free from the datapath; the read callbacks below snapshot them
- * under sc_kstat_mtx, which the kstat framework holds across ks_read.  The
- * counters are monotonic for the life of the device, so the callbacks assign
- * (not accumulate) the live values.
+ * bumped lock-free from the datapath; the read callbacks below copy them out
+ * under sc_kstat_mtx, which the kstat framework holds across ks_read and the
+ * datapath does not take, so a read can be a step behind.  The counters are
+ * monotonic for the life of the device, so the callbacks assign (not
+ * accumulate) the live values.
  * ------------------------------------------------------------------------ */
 
 struct ena_txq_kstats {
