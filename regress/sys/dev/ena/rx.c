@@ -487,6 +487,31 @@ test_length(const char *name, unsigned int len, int second)
 	return verdict(name);
 }
 
+static int
+test_offset(const char *name, unsigned int off, unsigned int n,
+    unsigned int len)
+{
+	setup(0);
+	rx_frame(0, n, off, len);
+	CHECK(ena_rxeof(&eq) == (int)n);
+	CHECK(eq.eq_rx_fault == 0 && messages == 0);
+	CHECK(stack.ml_len == 1);
+	CHECK(intact(stack.ml_head, len));
+	return verdict(name);
+}
+
+static int
+test_offset_overrun(const char *name, unsigned int off, unsigned int len)
+{
+	setup(0);
+	rx_frame(0, 1, 0, 60);
+	rx_frame(1, 1, 0, len)->ctx.pkt_offset = off;
+	ena_rxeof(&eq);
+	check_fault(1);
+	CHECK(slot_posted(1));
+	return verdict(name);
+}
+
 int
 main(void)
 {
@@ -501,6 +526,15 @@ main(void)
 	failed += test_length("length one above the cluster", MCLBYTES + 1, 0);
 	failed += test_length("length 65535", 65535, 0);
 	failed += test_length("second buffer too long", MCLBYTES + 1, 1);
+	failed += test_offset("offset 2", 2, 1, 60);
+	failed += test_offset("offset 255", 255, 1, 60);
+	failed += test_offset("offset 2, two buffers", 2, 2, 3000);
+	failed += test_offset("offset 64 fills the cluster", 64, 1,
+	    MCLBYTES - 64);
+	failed += test_offset_overrun("offset 1 with a full cluster", 1,
+	    MCLBYTES);
+	failed += test_offset_overrun("offset 255 one byte too far", 255,
+	    MCLBYTES - 254);
 	printf("failed=%d\n", failed);
 	return failed != 0;
 }

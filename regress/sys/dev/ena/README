@@ -89,10 +89,12 @@ ENA RX completion regression
 
 rx.sh compiles ena_rxeof() from the driver against a model whose
 ena_com_rx_pkt() returns scripted completions for a small ring of posted
-clusters.  It checks that good frames reach the stack intact, and that an
-error from ena_com_rx_pkt() or a buffer length above the cluster size
-faults the ring: nothing reaped on that pass is passed up, it is parked
-for the reset, and the reset is requested once.
+clusters.  It checks that good frames reach the stack intact, including
+frames the device stores at an offset into their first buffer, and that
+an error from ena_com_rx_pkt(), a buffer length above the cluster size or
+an offset that does not fit faults the ring: nothing reaped on that pass
+is passed up, it is parked for the reset, and the reset is requested
+once.
 
 	sh regress/sys/dev/ena/rx.sh sys/dev/pci/if_ena.c
 

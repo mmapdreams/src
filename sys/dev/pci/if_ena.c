@@ -1959,6 +1959,16 @@ ena_rxeof(struct ena_queue *eq)
 				val = ena_bufs[i].len;
 				goto fault;
 			}
+			/*
+			 * The device may store a packet some way into its
+			 * first buffer; the length counts from there.
+			 */
+			if (mh == NULL &&
+			    rx_ctx.pkt_offset + ena_bufs[i].len > MCLBYTES) {
+				why = "completion with bad offset";
+				val = rx_ctx.pkt_offset;
+				goto fault;
+			}
 			rb->erx_mbuf = NULL;
 
 			bus_dmamap_sync(sc->sc_dmat, rb->erx_map, 0,
@@ -1968,6 +1978,7 @@ ena_rxeof(struct ena_queue *eq)
 			m->m_len = ena_bufs[i].len;
 
 			if (mh == NULL) {
+				m->m_data += rx_ctx.pkt_offset;
 				mh = mt = m;
 				m->m_pkthdr.len = m->m_len;
 			} else {
