@@ -106,3 +106,20 @@ checked, and that only unfragmented TCP is offered to LRO.
 
 The model replaces the HAL's completion parsing; it has no DMA and no
 refill path.
+
+ENA interrupt setup regression
+
+intr.sh compiles ena_setup_interrupts() and ena_free_queues() from the
+driver against a platform with a set number of CPUs, an MSI-X table of
+a set size and an interrupt controller that has only so many vectors
+for one device.  When a queue interrupt cannot be established the
+driver must come up with half the queues rather than fail the attach,
+down to one queue, with one interrupt per queue and one for the admin
+queue and nothing left over from the attempts that failed.  When there
+is no vector for a queue at all, or the controller does not take
+vectors back, the attach must fail with every interrupt, the queue
+array and the interrupt map released.
+
+	sh regress/sys/dev/ena/intr.sh sys/dev/pci/if_ena.c
+
+The model delivers no interrupts.
