@@ -29,6 +29,11 @@ enum { SIOCSIFADDR = 1, SIOCSIFFLAGS, SIOCSIFMTU, SIOCGIFMEDIA, SIOCSIFMEDIA,
 #define PCI_ID_REG 0
 #define PCI_COMMAND_STATUS_REG 4
 #define PCI_COMMAND_MEM_ENABLE 2
+#define NKSTAT 0
+#define DETACH_FORCE 1
+#define IFM_INST_ANY (-1)
+#define M_DEVBUF 0
+#define free(p, t, s) ((void)(p))
 #define DEVICE_ID 0xec201d0fU
 #define ETHER_ADDR_LEN 6
 #define IFF_UP 1
@@ -53,6 +58,7 @@ enum { SIOCSIFADDR = 1, SIOCSIFFLAGS, SIOCSIFMTU, SIOCGIFMEDIA, SIOCSIFMEDIA,
 #define ena_trc_err(dev, ...) ((void)(dev))
 
 enum ena_regs_reset_reason_types {
+	ENA_REGS_RESET_NORMAL = 0,
 	ENA_REGS_RESET_ADMIN_TO = 2,
 	ENA_REGS_RESET_GENERIC = 13
 };
@@ -70,6 +76,7 @@ struct ifqueue { int unused; };
 struct if_rxring { int unused; };
 struct mutex { int unused; };
 struct timeout { int armed, delay; };
+struct device { int unused; };
 struct ifnet {
 	int if_flags, if_link_state;
 	unsigned int if_mtu, if_hardmtu;
@@ -87,10 +94,16 @@ struct ena_queue {
 	struct ena_com_io_cq *eq_tx_cq, *eq_rx_cq;
 	struct if_rxring eq_rx_ring;
 	struct mutex eq_rx_mtx;
+	void *eq_ih;
 	int posted, held;		/* RX clusters with the device, parked */
 };
 struct ena_softc {
+	struct device sc_dev;
 	struct { struct ifnet ac_if; unsigned char ac_enaddr[6]; } sc_arpcom;
+	struct { int reg_bar_t, mem_bar_t; long reg_bar_h, mem_bar_h; } sc_bus;
+	size_t sc_reg_ios, sc_mem_ios;
+	void *sc_intrmap;
+	int sc_link_task, sc_detaching;
 	struct ena_com_dev *sc_ena_dev;
 	struct ena_queue *sc_queues;
 	unsigned int sc_nqueues, sc_tx_ring_size, sc_rx_ring_size;
@@ -121,7 +134,8 @@ static int reset_error, init_error, feature_changed;
 /* What happened. */
 static int resets, admin_inits, interrupts, violations, failed;
 static int clusters_freed;
-static int task_pending;
+static int task_pending, detached;
+static void *systq;
 static uint64_t now_ns;
 static int admin_live;
 static struct ena_softc *current;
@@ -154,6 +168,7 @@ void ena_media_status(struct ifnet *, struct ifmediareq *);
 void ena_recover_later(struct ena_softc *, int);
 void ena_tick(void *);
 int ena_ioctl(struct ifnet *, u_long, caddr_t);
+int ena_detach(struct device *, int);
 
 int splnet(void) { return 0; }
 void splx(int s) { (void)s; }
@@ -175,6 +190,15 @@ pci_conf_read(int pc, int tag, int reg)
 void timeout_add_sec(struct timeout *t, int s) { t->armed = 1; t->delay = s; }
 void timeout_del(struct timeout *t) { t->armed = 0; }
 void task_add(void *tq, int *t) { (void)tq; (void)t; task_pending = 1; }
+void taskq_del_barrier(void *tq, int *t)
+{ (void)t; if (tq != systq) task_pending = 0; }
+void taskq_destroy(void *tq) { (void)tq; }
+void pci_intr_disestablish(int pc, void *ih) { (void)pc; (void)ih; }
+void ifmedia_delete_instance(int *m, int i) { (void)m; (void)i; }
+void ether_ifdetach(struct ifnet *i) { (void)i; }
+void if_detach(struct ifnet *i) { (void)i; detached = 1; }
+void intrmap_destroy(void *m) { (void)m; }
+void bus_space_unmap(int t, long h, size_t s) { (void)t; (void)h; (void)s; }
 int ifmedia_ioctl(struct ifnet *i, struct ifreq *r, int *m, u_long c)
 { (void)i; (void)r; (void)m; (void)c; return 0; }
 int ether_ioctl(struct ifnet *i, void *a, u_long c, caddr_t d)
@@ -261,8 +285,8 @@ ena_com_io_queue_free(struct ena_com_dev *d, struct ena_com_io_sq *io_sq,
     struct ena_com_io_cq *io_cq)
 {
 	(void)d;
-	if ((io_sq->rings && io_sq->dev_live) ||
-	    (io_cq->rings && io_cq->dev_live))
+	if (!dev_gone && ((io_sq->rings && io_sq->dev_live) ||
+	    (io_cq->rings && io_cq->dev_live)))
 		violation("ring memory freed under a live device queue");
 	io_sq->rings = io_cq->rings = 0;
 }
@@ -286,14 +310,24 @@ ena_com_dev_reset(struct ena_com_dev *d, enum ena_regs_reset_reason_types r)
 	return 0;
 }
 
+/* The device also writes to the admin rings and the register-read buffer. */
+static void
+admin_mem_free(const char *what)
+{
+	if (current->sc_admin_up || !current->sc_dev_quiesced)
+		violation("%s freed under a live device", what);
+}
+
 void ena_com_rss_destroy(struct ena_com_dev *d) { (void)d; }
-void ena_com_delete_host_info(struct ena_com_dev *d) { (void)d; }
+void ena_com_delete_host_info(struct ena_com_dev *d)
+{ (void)d; admin_mem_free("host info"); }
+void ena_com_mmio_reg_read_request_destroy(struct ena_com_dev *d)
+{ (void)d; admin_mem_free("register-read buffer"); }
 void
 ena_com_admin_destroy(struct ena_com_dev *d)
 {
 	(void)d;
-	if (current->sc_admin_up || !current->sc_dev_quiesced)
-		violation("admin rings freed under a live device");
+	admin_mem_free("admin rings");
 	admin_live = 0;
 }
 
@@ -370,7 +404,7 @@ ena_queue_free(struct ena_softc *sc, struct ena_queue *eq, int rx_acked)
 	eq->posted = 0;
 	if (!rx_acked)
 		return;
-	if (eq->held && (d->io_sq_queues[qid].dev_live ||
+	if (eq->held && !dev_gone && (d->io_sq_queues[qid].dev_live ||
 	    d->io_cq_queues[qid].dev_live))
 		violation("RX clusters freed under a live device queue");
 	clusters_freed += eq->held;
@@ -435,7 +469,7 @@ setup(void)
 	sc.sc_reset_tq = &sc;
 	sc.sc_pci_id = DEVICE_ID;
 	dev_gone = dev_unconfigured = 0;
-	task_pending = 0;
+	task_pending = detached = 0;
 	now_ns = 0;
 	dev.running = true;
 	admin_wedged = admin_refuse = reset_error = init_error = 0;
@@ -720,6 +754,39 @@ main(void)
 	ena_reset_task(&sc);
 	result("stale recovery request leaves a stopped interface alone",
 	    resets == 0 && admin_inits == 0 && !running());
+
+	/* detach */
+	setup();
+	result("detach: device reset, everything freed",
+	    ena_detach(&sc.sc_dev, 0) == 0 && detached && resets == 1 &&
+	    host_rings() == 0 && parked() == 0 && clusters_freed == 8 &&
+	    !admin_live);
+
+	setup();
+	dev_gone = 1;
+	result("forced detach of a device that is off the bus: everything "
+	    "freed", ena_detach(&sc.sc_dev, DETACH_FORCE) == 0 && detached &&
+	    host_rings() == 0 && parked() == 0 && clusters_freed == 8);
+
+	setup();
+	reset_error = ETIMEDOUT;
+	result("forced detach of a device that will not reset: detached, its "
+	    "memory given up, not freed",
+	    ena_detach(&sc.sc_dev, DETACH_FORCE) == 0 && detached &&
+	    host_rings() == 4 && clusters_freed == 0 && admin_live);
+
+	setup();
+	reset_error = ETIMEDOUT;
+	result("plain detach of a device that will not reset: refused",
+	    ena_detach(&sc.sc_dev, 0) == EBUSY && !detached &&
+	    host_rings() == 4 && clusters_freed == 0);
+
+	setup();
+	sc.sc_detaching = 1;
+	ena_reset_task(&sc);
+	ena_stop(&sc);
+	result("no recovery and no bring-up once a detach has started",
+	    resets == 0 && ena_init(&sc) == ENXIO && !running());
 
 	setup();
 	result("admin handler runs while the admin queue is up",

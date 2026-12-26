@@ -515,6 +515,7 @@ ena_detach(struct device *self, int flags)
 	struct ena_com_dev *ena_dev = sc->sc_ena_dev;
 	struct ifnet *ifp = &sc->sc_arpcom.ac_if;
 	unsigned int i;
+	int leak = 0;
 
 	/*
 	 * An attach that failed before ena_setup_interrupts left sc_ena_dev
@@ -525,6 +526,15 @@ ena_detach(struct device *self, int flags)
 	 */
 	if (ena_dev == NULL)
 		return (0);
+
+	/*
+	 * No recovery or bring-up may start from here on, and a recovery
+	 * already running has to finish first: it would bring the interface
+	 * back up underneath the teardown.
+	 */
+	sc->sc_detaching = 1;
+	if (sc->sc_reset_tq != NULL)
+		taskq_del_barrier(sc->sc_reset_tq, &sc->sc_reset_task);
 
 	/*
 	 * Quiesce software users, retaining DMA memory until the device has
@@ -538,16 +548,26 @@ ena_detach(struct device *self, int flags)
 	 * task.  Stop new admin completions and reset the device (pure MMIO, no
 	 * admin/AENQ dependency) before tearing the admin path down.
 	 */
-	atomic_store_int(&sc->sc_admin_up, 0);
-	membar_sync();
-	ena_com_set_admin_polling_mode(ena_dev, true);
-	intr_barrier(sc->sc_admin_ih);
-	if (sc->sc_admin_initialized)
-		ena_com_set_admin_running_state(ena_dev, false);
-	if (ena_com_dev_reset(ena_dev, ENA_REGS_RESET_NORMAL) != 0)
-		return (EBUSY);
-	sc->sc_dev_quiesced = 1;
-	ena_destroy_io_queues(sc);
+	if (ena_hw_reset(sc, ENA_REGS_RESET_NORMAL) != 0) {
+		/*
+		 * No acknowledgement.  A device that is off the bus can write
+		 * to nothing.  One that is still there might, so a detach that
+		 * may fail does, and one that may not gives up the memory the
+		 * device can reach rather than free it.
+		 */
+		if (!ena_dev_present(sc))
+			sc->sc_dev_quiesced = 1;
+		else if (!ISSET(flags, DETACH_FORCE)) {
+			sc->sc_detaching = 0;
+			return (EBUSY);
+		} else
+			leak = 1;
+	}
+	if (leak) {
+		for (i = 0; i < sc->sc_nqueues; i++)
+			ena_queue_free(sc, &sc->sc_queues[i], 0);
+	} else
+		ena_destroy_io_queues(sc);
 
 	/*
 	 * The admin handler can no longer touch its rings or queue link tasks.
@@ -568,20 +588,22 @@ ena_detach(struct device *self, int flags)
 	ether_ifdetach(ifp);
 	if_detach(ifp);
 
-	/*
-	 * RSS host state is allocated lazily on the first up; free it (DMA
-	 * memory only, issues no admin commands).
-	 */
-	if (sc->sc_rss_ready) {
-		ena_com_rss_destroy(ena_dev);
-		sc->sc_rss_ready = 0;
-	}
+	if (!leak) {
+		/*
+		 * RSS host state is allocated lazily on the first up; free it
+		 * (DMA memory only, issues no admin commands).
+		 */
+		if (sc->sc_rss_ready) {
+			ena_com_rss_destroy(ena_dev);
+			sc->sc_rss_ready = 0;
+		}
 
-	/* Tear down the admin queues and the mmio readless mechanism. */
-	ena_com_delete_host_info(ena_dev);
-	if (sc->sc_admin_initialized)
-		ena_com_admin_destroy(ena_dev);
-	ena_com_mmio_reg_read_request_destroy(ena_dev);
+		/* The admin queues and the mmio readless mechanism. */
+		ena_com_delete_host_info(ena_dev);
+		if (sc->sc_admin_initialized)
+			ena_com_admin_destroy(ena_dev);
+		ena_com_mmio_reg_read_request_destroy(ena_dev);
+	}
 
 	/* Release the per-queue interrupts, the queue array and the map. */
 	for (i = 0; i < sc->sc_nqueues; i++) {
@@ -1307,6 +1329,9 @@ ena_init(struct ena_softc *sc)
 	struct ifnet *ifp = &sc->sc_arpcom.ac_if;
 	unsigned int i;
 	int rc;
+
+	if (sc->sc_detaching)
+		return (ENXIO);
 
 	if (ISSET(ifp->if_flags, IFF_RUNNING))
 		ena_stop(sc);
@@ -2464,8 +2489,8 @@ ena_reset_task(void *arg)
 
 	NET_LOCK();
 	s = splnet();
-	if (ISSET(ifp->if_flags, IFF_RUNNING) ||
-	    (sc->sc_recover && ISSET(ifp->if_flags, IFF_UP))) {
+	if (!sc->sc_detaching && (ISSET(ifp->if_flags, IFF_RUNNING) ||
+	    (sc->sc_recover && ISSET(ifp->if_flags, IFF_UP)))) {
 		if (ISSET(ifp->if_flags, IFF_RUNNING)) {
 			for (i = 0; i < sc->sc_nqueues; i++)
 				sc->sc_queues[i].eq_kst_resets++;
