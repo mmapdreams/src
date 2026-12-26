@@ -448,6 +448,11 @@ static uint64_t gicr_base;
 static uint64_t gicr_size;
 static uint64_t gicr_stride;
 
+/* Redistributor frames given per CPU, in ascending order. */
+#define GICR_MAXFRAMES	256
+static uint64_t gicr_frames[GICR_MAXFRAMES];
+static int gicr_nframes;
+
 void
 efi_acpi_madt_gicc(struct acpi_madt_gicc *gicc)
 {
@@ -455,6 +460,7 @@ efi_acpi_madt_gicc(struct acpi_madt_gicc *gicc)
 	void *node, *child;
 	uint64_t reg;
 	char name[32];
+	int i;
 
 	/* Skip disabled CPUs. */
 	if ((gicc->flags & ACPI_PROC_ENABLE) == 0)
@@ -483,27 +489,57 @@ efi_acpi_madt_gicc(struct acpi_madt_gicc *gicc)
 
 	/*
 	 * The redistributor base address may be specified per-CPU.
-	 * In that case we will need to reconstruct the base, size and
+	 * In that case we will need to reconstruct the regions and
 	 * stride to use for the redistributor registers.
 	 */
-	if (gicc->gicr_base_address > 0) {
-		if (gicr_base > 0) {
-			uint32_t size;
-
-			if (gicc->gicr_base_address < gicr_base)
-				size = gicr_base - gicc->gicr_base_address;
-			else
-				size = gicc->gicr_base_address - gicr_base;
-			if (gicr_stride == 0 || size < gicr_stride)
-				gicr_stride = size;
-			if (gicr_size == 0 || size > gicr_size)
-				gicr_size = size;
-			gicr_base = MIN(gicr_base, gicc->gicr_base_address);
-		} else {
-			gicr_base = gicc->gicr_base_address;
-			gicr_size = 0x20000;
+	if (gicc->gicr_base_address > 0 && gicr_nframes < GICR_MAXFRAMES) {
+		for (i = 0; i < gicr_nframes; i++) {
+			if (gicr_frames[i] >= gicc->gicr_base_address)
+				break;
+		}
+		if (i == gicr_nframes ||
+		    gicr_frames[i] != gicc->gicr_base_address) {
+			memmove(&gicr_frames[i + 1], &gicr_frames[i],
+			    (gicr_nframes - i) * sizeof(gicr_frames[0]));
+			gicr_frames[i] = gicc->gicr_base_address;
+			gicr_nframes++;
 		}
 	}
+}
+
+/*
+ * Turn the per-CPU redistributor frames into regions.  Evenly spaced
+ * frames form a single region.  Frames in separate blocks, or with
+ * gaps between them, each become a region of their own: a walk over
+ * one region spanning them all ends at the last frame of the first
+ * block or reads frames that are not there.
+ */
+int
+efi_acpi_madt_gicr_frames(uint64_t *reg)
+{
+	uint64_t size, span;
+	int i;
+
+	gicr_stride = 0;
+	for (i = 1; i < gicr_nframes; i++) {
+		size = gicr_frames[i] - gicr_frames[i - 1];
+		if (gicr_stride == 0 || size < gicr_stride)
+			gicr_stride = size;
+	}
+
+	span = gicr_frames[gicr_nframes - 1] - gicr_frames[0];
+	if (span == (gicr_nframes - 1) * gicr_stride) {
+		reg[0] = htobe64(gicr_frames[0]);
+		reg[1] = htobe64(gicr_nframes > 1 ? span + gicr_stride :
+		    0x20000);
+		return 1;
+	}
+
+	for (i = 0; i < gicr_nframes; i++) {
+		reg[2 * i] = htobe64(gicr_frames[i]);
+		reg[2 * i + 1] = htobe64(gicr_stride);
+	}
+	return gicr_nframes;
 }
 
 void
@@ -583,10 +619,11 @@ void
 efi_acpi_madt(struct acpi_table_header *hdr)
 {
 	struct acpi_madt *madt = (struct acpi_madt *)hdr;
+	static uint64_t reg[2 + 2 * GICR_MAXFRAMES];
 	char *compat;
-	uint64_t reg[4];
 	char *addr;
 	void *node;
+	int nregions = 1;
 
 	/* GIC support was introduced in ACPI 5.0. */
 	if (madt->hdr_revision < 3)
@@ -646,8 +683,12 @@ efi_acpi_madt(struct acpi_table_header *hdr)
 		compat = "arm,gic-v3";
 		reg[0] = htobe64(gicd_base);
 		reg[1] = htobe64(0x10000);
-		reg[2] = htobe64(gicr_base);
-		reg[3] = htobe64(gicr_size + gicr_stride);
+		if (gicr_nframes > 0) {
+			nregions = efi_acpi_madt_gicr_frames(&reg[2]);
+		} else {
+			reg[2] = htobe64(gicr_base);
+			reg[3] = htobe64(gicr_size);
+		}
 		break;
 	default:
 		return;
@@ -656,7 +697,13 @@ efi_acpi_madt(struct acpi_table_header *hdr)
 	/* Update "interrupt-controller" node. */
 	node = fdt_find_node("/interrupt-controller");
 	fdt_node_set_string_property(node, "compatible", compat);
-	fdt_node_set_property(node, "reg", reg, sizeof(reg));
+	fdt_node_set_property(node, "reg", reg,
+	    (2 + 2 * nregions) * sizeof(reg[0]));
+	if (nregions > 1) {
+		uint32_t regions = htobe32(nregions);
+		fdt_node_add_property(node, "#redistributor-regions",
+		    &regions, sizeof(regions));
+	}
 	if (gicr_stride > 0) {
 		uint64_t stride = htobe64(gicr_stride);
 		fdt_node_add_property(node, "redistributor-stride",
