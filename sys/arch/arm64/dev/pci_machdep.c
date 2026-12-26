@@ -74,12 +74,36 @@ pci_msi_enable(pci_chipset_tag_t pc, pcitag_t tag,
 	pci_conf_write(pc, tag, off, reg | PCI_MSI_MC_MSIE);
 }
 
+/*
+ * The address in the BAR that holds the MSI-X table.  This reads the
+ * BAR and nothing else: pci_mapreg_info() would size it, which turns
+ * memory decoding off and writes all ones to the BAR, and a device may
+ * lose the table entries it already has over that.
+ */
+int
+pci_msix_table_base(pci_chipset_tag_t pc, pcitag_t tag, int bir,
+    bus_addr_t *basep)
+{
+	pcireg_t reg;
+	bus_addr_t base;
+
+	reg = pci_conf_read(pc, tag, bir);
+	if (PCI_MAPREG_TYPE(reg) != PCI_MAPREG_TYPE_MEM)
+		return -1;
+	base = PCI_MAPREG_MEM_ADDR(reg);
+	if (PCI_MAPREG_MEM_TYPE(reg) == PCI_MAPREG_MEM_TYPE_64BIT)
+		base |= (bus_addr_t)pci_conf_read(pc, tag, bir + 4) << 32;
+
+	*basep = base;
+	return 0;
+}
+
 int
 pci_msix_table_map(pci_chipset_tag_t pc, pcitag_t tag,
     bus_space_tag_t memt, bus_space_handle_t *memh)
 {
 	bus_addr_t base;
-	pcireg_t reg, table, type;
+	pcireg_t reg, table;
 	int bir, offset;
 	int off, tblsz;
 
@@ -92,8 +116,7 @@ pci_msix_table_map(pci_chipset_tag_t pc, pcitag_t tag,
 	tblsz = PCI_MSIX_MC_TBLSZ(reg) + 1;
 
 	bir = PCI_MAPREG_START + bir * 4;
-	type = pci_mapreg_type(pc, tag, bir);
-	if (pci_mapreg_info(pc, tag, bir, type, &base, NULL, NULL) ||
+	if (pci_msix_table_base(pc, tag, bir, &base) ||
 	    bus_space_map(memt, base + offset, tblsz * 16, 0, memh))
 		return -1;
 
@@ -196,7 +219,8 @@ _pci_intr_map_msix(struct pci_attach_args *pa, int vec,
 {
 	pci_chipset_tag_t pc = pa->pa_pc;
 	pcitag_t tag = pa->pa_tag;
-	pcireg_t reg, table, type;
+	pcireg_t reg, table, type, csr;
+	bus_addr_t base;
 	int bir, off;
 
 	if ((pa->pa_flags & PCI_FLAGS_MSI_ENABLED) == 0 ||
@@ -206,11 +230,28 @@ _pci_intr_map_msix(struct pci_attach_args *pa, int vec,
 	if (vec > PCI_MSIX_MC_TBLSZ(reg))
 		return -1;
 
+	/*
+	 * Give the BAR of the table an address if it has none.  Once it
+	 * has one leave it alone, see pci_msix_table_base(); this is
+	 * called for every vector.
+	 */
 	table = pci_conf_read(pc, tag, off + PCI_MSIX_TABLE);
 	bir = PCI_MAPREG_START + (table & PCI_MSIX_TABLE_BIR) * 4;
-	type = pci_mapreg_type(pc, tag, bir);
-	if (pci_mapreg_assign(pa, bir, type, NULL, NULL))
+	if (pci_msix_table_base(pc, tag, bir, &base))
 		return -1;
+	if (base == 0) {
+		type = pci_mapreg_type(pc, tag, bir);
+		if (pci_mapreg_assign(pa, bir, type, NULL, NULL))
+			return -1;
+	} else {
+		csr = pci_conf_read(pc, tag, PCI_COMMAND_STATUS_REG);
+		if ((csr & (PCI_COMMAND_MEM_ENABLE |
+		    PCI_COMMAND_MASTER_ENABLE)) != (PCI_COMMAND_MEM_ENABLE |
+		    PCI_COMMAND_MASTER_ENABLE))
+			pci_conf_write(pc, tag, PCI_COMMAND_STATUS_REG,
+			    csr | PCI_COMMAND_MEM_ENABLE |
+			    PCI_COMMAND_MASTER_ENABLE);
+	}
 
 	ihp->ih_pc = pa->pa_pc;
 	ihp->ih_tag = pa->pa_tag;
