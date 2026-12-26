@@ -746,6 +746,72 @@ run_reserve(unsigned int max_bufs)
 	return result("ring space reserved for the device limit", ok);
 }
 
+/*
+ * The device's LLQ window takes an entry once.  A region copy may store a
+ * word more than once; the model's counts itself.
+ */
+struct ena_bus {
+	int mem_bar_t;
+	uint64_t *mem_bar_h;
+};
+typedef uintptr_t vaddr_t;
+static int region_copies;
+
+static void
+bus_space_write_region_8(int t, uint64_t *h, bus_size_t o,
+    const uint64_t *src, bus_size_t n)
+{
+	(void)t;
+	region_copies++;
+	memmove((char *)h + o, src, n * 8);
+}
+
+static void *
+bus_space_vaddr(int t, uint64_t *h)
+{
+	(void)t;
+	return h;
+}
+
+#include "plat.h"
+
+/* The stores must be ones the compiler may not merge into a string copy. */
+void (*const llq_write)(volatile uint64_t *, const uint64_t *, size_t) =
+    ena_llq_write;
+
+static int
+run_llq(const char *name, unsigned int size, unsigned int slot)
+{
+	uint64_t window[4 * 32 + 2], entry[32];
+	struct ena_bus bus = { 0, window + 1 };
+	unsigned int i, words = size / 8;
+	bool ok = true;
+
+	(void)bus;
+	(void)bus_space_write_region_8;
+	(void)bus_space_vaddr;
+	for (i = 0; i < sizeof(window) / sizeof(window[0]); i++)
+		window[i] = 0xdeadbeef00000000ULL + i;
+	for (i = 0; i < 32; i++)
+		entry[i] = 0x0102030405060708ULL * (i + 1);
+	region_copies = 0;
+
+	ENA_MEMCPY_TO_DEVICE_64(&bus, (uint8_t *)(window + 1) + slot * size,
+	    (uint8_t *)entry, size);
+
+	for (i = 0; i < sizeof(window) / sizeof(window[0]); i++) {
+		unsigned int first = 1 + slot * words;
+
+		if (i >= first && i < first + words)
+			ok = ok && window[i] == entry[i - first];
+		else
+			ok = ok && window[i] == 0xdeadbeef00000000ULL + i;
+	}
+	for (i = 0; i < 32; i++)
+		ok = ok && entry[i] == 0x0102030405060708ULL * (i + 1);
+	return result(name, ok && region_copies == 0);
+}
+
 /* The longest frame the interface can be set to send, VLAN tag included. */
 static int
 run_mtu(const char *name, unsigned int max_bufs, uint32_t max_mtu, int nm)
@@ -787,6 +853,9 @@ main(void)
 	failed += run_mtu("frame at the largest MTU", ENA_PKT_MAX_BUFS, 9216,
 	    5);
 	failed += run_mtu("frame at the largest MTU, one buffer", 1, 9216, 5);
-	printf("failed=%d cases=21\n", failed);
+	failed += run_llq("LLQ entry of 128 bytes, stored once", 128, 0);
+	failed += run_llq("LLQ entry of 128 bytes, last slot", 128, 3);
+	failed += run_llq("LLQ entry of 256 bytes, stored once", 256, 1);
+	printf("failed=%d cases=24\n", failed);
 	return failed != 0;
 }

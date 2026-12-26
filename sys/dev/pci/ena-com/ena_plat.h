@@ -340,24 +340,21 @@ ena_reg_read32(struct ena_bus *bus, bus_size_t offset)
 }
 
 /*
- * Copy a completed bounce buffer into the LLQ descriptor window.
- *
- * This goes through bus_space(9) rather than storing through the mapping's
- * virtual address: on some devices a plain pointer write to that window is
- * discarded -- the bytes read back as zero and nothing is transmitted -- while
- * the same store issued as an MMIO write lands.  The window is mapped LINEAR,
- * so dst is bus_space_vaddr() plus an offset, which is recovered here.
+ * Copy a completed bounce buffer into the LLQ descriptor window.  The
+ * device takes an entry once, so each word is stored once: no string copy.
  */
+static inline void
+ena_llq_write(volatile uint64_t *dst, const uint64_t *src, size_t size)
+{
+	size_t i;
+
+	for (i = 0; i < size / 8; i++)
+		dst[i] = src[i];
+}
+
 #define ENA_MEMCPY_TO_DEVICE_64(bus, dst, src, size)			\
-	do {								\
-		struct ena_bus *_b = (bus);				\
-		bus_size_t _o = (bus_size_t)((vaddr_t)(dst) -		\
-		    (vaddr_t)bus_space_vaddr(_b->mem_bar_t,		\
-		    _b->mem_bar_h));					\
-									\
-		bus_space_write_region_8(_b->mem_bar_t, _b->mem_bar_h,	\
-		    _o, (const uint64_t *)(src), (size) / 8);		\
-	} while (0)
+	ena_llq_write((volatile uint64_t *)(dst),			\
+	    (const uint64_t *)(src), (size))
 
 #define memcpy_toio memcpy
 
