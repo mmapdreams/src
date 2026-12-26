@@ -2097,10 +2097,15 @@ void
 agintc_intr_disestablish_msi(void *cookie)
 {
 	struct agintc_lpi_info *li = *(void **)cookie;
+	struct agintc_msi_device *md;
 
 	agintc_intr_disestablish(li->li_ih);
 	agintc_msi_discard(li);
 	agintc_msi_inv(li);
+
+	md = agintc_msi_find_device(li->li_msic, li->li_deviceid);
+	if (md != NULL)
+		md->md_events &= ~(1U << li->li_eventid);
 
 	free(li, M_DEVBUF, sizeof(*li));
 	*(void **)cookie = NULL;
