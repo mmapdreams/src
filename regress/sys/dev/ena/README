@@ -1,14 +1,15 @@
-ENA recovery regression
+ENA stop and recovery regression
 
-Compiles the driver's reset task, device recovery function and admin
-interrupt handler from sys/dev/pci/if_ena.c against a small model of the
-ena-com HAL whose admin queue has stopped completing commands, then runs
-eight cases: a timed-out admin queue is rebuilt before I/O restarts;
-repeated recovery; an admin queue already marked dead; a failed hardware
-reset retains its DMA memory and permits a retry; a failed admin
-initialization stays interrupt-safe until a retry; a changed device
-identity is rejected; a stale reset task leaves a stopped interface alone;
-a masked admin handler never touches destroyed rings.
+Compiles the driver's stop, queue teardown, reset and recovery functions
+from sys/dev/pci/if_ena.c, and the HAL's queue teardown from
+sys/dev/pci/ena-com/ena_com.c, against a model device that tracks which
+queues the device still has and which host memory it may still write to.
+The device's admin queue can stop answering, refuse a command, or the
+device can fail to reset.  The cases take the interface down and recover
+it in each of those states and fail if ring or cluster memory is freed
+while the device can still write to it, if the device is left with
+queues nothing will reclaim, or if recovery does not end in a working
+interface or a retryable failure.
 
 	make regress
 
@@ -16,10 +17,7 @@ or, from the top of the tree,
 
 	sh regress/sys/dev/ena/reset.sh sys/dev/pci/if_ena.c
 
-The failure the model reproduces is a keep-alive watchdog timeout whose
-DESTROY_SQ then times out, after which CREATE_CQ returns ENODEV and the
-interface stays down until the host reboots.  The model emulates no DMA,
-MMIO or MSI-X; it needs no ENA hardware.
+The model emulates no DMA, MMIO or MSI-X; it needs no ENA hardware.
 
 ENA keep-alive watchdog regression
 

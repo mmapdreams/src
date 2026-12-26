@@ -1,27 +1,68 @@
-/* Recovery regression: execute the production functions with a wedged AQ. */
-#include <assert.h>
+/*
+ * Stop and recovery regression: run the driver's own functions, and the
+ * HAL's queue teardown, against a device whose admin queue can stop
+ * answering, refuse a command, or fail to reset.
+ */
 #include <errno.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
-#define IFF_RUNNING 1
-#define IFF_UP 2
-#define LINK_STATE_DOWN 0
-#define ENA_REGS_RESET_GENERIC 0
+typedef uint16_t u16;
+
+#define NQ 2				/* queue pairs */
+#define ENA_TOTAL_NUM_QUEUES (2 * NQ)
+#define ENA_IO_TXQ_IDX(q) (2 * (q))
+#define ENA_IO_RXQ_IDX(q) (2 * (q) + 1)
+#define ENA_COM_INVAL EINVAL
+#define ENA_RX_RING_LWM 64
 #define ETHER_ADDR_LEN 6
+#define IFF_UP 1
+#define IFF_RUNNING 2
+#define LINK_STATE_DOWN 2
 #define ISSET(v, f) ((v) & (f))
+#define SET(v, f) ((v) |= (f))
 #define ENA_DEVNAME(sc) "ena-test"
 #define NET_LOCK() ((void)0)
 #define NET_UNLOCK() ((void)0)
 #define membar_producer() ((void)0)
 #define membar_consumer() ((void)0)
 #define membar_sync() ((void)0)
+#define unlikely(x) (x)
+#define ena_trc_err(dev, ...) ((void)(dev))
 
-struct ifnet { int if_flags, if_link_state; unsigned int if_mtu; };
-struct ena_com_dev { bool running, polling; };
-struct ena_queue { unsigned int eq_kst_resets; };
+enum ena_regs_reset_reason_types {
+	ENA_REGS_RESET_ADMIN_TO = 2,
+	ENA_REGS_RESET_GENERIC = 13
+};
+
+/* One direction of a queue as the HAL holds it. */
+struct ena_com_io_sq { int rings, dev_live; };
+struct ena_com_io_cq { int rings, dev_live; };
+struct ena_com_dev {
+	bool running, polling;
+	struct ena_com_io_sq io_sq_queues[ENA_TOTAL_NUM_QUEUES];
+	struct ena_com_io_cq io_cq_queues[ENA_TOTAL_NUM_QUEUES];
+};
+struct ena_eth_io_intr_reg { int unused; };
+struct ifqueue { int unused; };
+struct if_rxring { int unused; };
+struct mutex { int unused; };
+struct ifnet {
+	int if_flags, if_link_state;
+	unsigned int if_mtu;
+	struct ifqueue *if_ifqs[NQ];
+};
+struct ena_queue {
+	unsigned int eq_idx, eq_rx_ring_size, eq_kst_resets;
+	struct ena_com_io_sq *eq_tx_sq, *eq_rx_sq;
+	struct ena_com_io_cq *eq_tx_cq, *eq_rx_cq;
+	struct if_rxring eq_rx_ring;
+	struct mutex eq_rx_mtx;
+	int posted, held;		/* RX clusters with the device, parked */
+};
 struct ena_softc {
 	struct { struct ifnet ac_if; unsigned char ac_enaddr[6]; } sc_arpcom;
 	struct ena_com_dev *sc_ena_dev;
@@ -30,6 +71,8 @@ struct ena_softc {
 	unsigned int sc_tx_offload_cap;
 	unsigned int sc_admin_up;
 	int sc_admin_initialized, sc_rss_ready, sc_up, sc_dev_quiesced;
+	int sc_io_unacked, sc_tick;
+	uint64_t sc_keep_alive_ts;
 	void *sc_admin_ih;
 };
 struct ena_com_dev_get_features_ctx {
@@ -37,66 +80,167 @@ struct ena_com_dev_get_features_ctx {
 	struct { unsigned int tx; } offload;
 };
 
-int resets, frees, admin_inits, interrupts, reset_error, init_error;
-int feature_changed;
-int quiesced, dma_stopped, missing_admin, io_live, admin_live;
-struct ena_softc *current;
+/* What the device does. */
+static int admin_wedged;	/* admin commands are never completed */
+static int admin_refuse;	/* DESTROY is answered with an error */
+static int reset_error, init_error, feature_changed;
+/* What happened. */
+static int resets, admin_inits, interrupts, violations, failed;
+static int clusters_freed;
+static int admin_live;
+static struct ena_softc *current;
+static struct ifqueue ifqs[NQ];
 
+static void
+violation(const char *fmt, ...)
+{
+	va_list ap;
+
+	va_start(ap, fmt);
+	printf("  violation: ");
+	vprintf(fmt, ap);
+	printf("\n");
+	va_end(ap);
+	violations++;
+}
+
+int ena_init(struct ena_softc *);
+void ena_stop(struct ena_softc *);
+void ena_destroy_io_queues(struct ena_softc *);
+int ena_hw_reset(struct ena_softc *, enum ena_regs_reset_reason_types);
 int ena_reset_device(struct ena_softc *);
+void ena_reset_task(void *);
+int ena_intr_admin(void *);
+
 int splnet(void) { return 0; }
 void splx(int s) { (void)s; }
 unsigned int atomic_load_int(unsigned int *p) { return *p; }
 void atomic_store_int(unsigned int *p, unsigned int v) { *p = v; }
 void intr_barrier(void *p) { (void)p; }
 void if_link_state_change(struct ifnet *p) { (void)p; }
+uint64_t getnsecuptime(void) { return 0; }
+void timeout_add_sec(int *t, int s) { (void)s; *t = 1; }
+void mtx_enter(struct mutex *m) { (void)m; }
+void mtx_leave(struct mutex *m) { (void)m; }
+void if_rxr_init(struct if_rxring *r, int l, int h) { (void)r; (void)l; (void)h; }
+void ifq_clr_oactive(struct ifqueue *q) { (void)q; }
+void ifq_restart(struct ifqueue *q) { (void)q; }
+void ena_com_update_intr_reg(struct ena_eth_io_intr_reg *r, int a, int b,
+    bool u, bool n) { (void)r; (void)a; (void)b; (void)u; (void)n; }
+void ena_com_unmask_intr(struct ena_com_io_cq *cq,
+    struct ena_eth_io_intr_reg *r) { (void)cq; (void)r; }
+void ena_rss_configure(struct ena_softc *sc) { (void)sc; }
+int ena_com_set_dev_mtu(struct ena_com_dev *d, unsigned int mtu)
+{ (void)d; (void)mtu; return 0; }
+
+bool ena_com_get_admin_running_state(struct ena_com_dev *d)
+{ return d->running; }
 void ena_com_set_admin_running_state(struct ena_com_dev *d, bool v)
 { d->running = v; }
 void ena_com_set_admin_polling_mode(struct ena_com_dev *d, bool v)
 { d->polling = v; }
 void ena_com_admin_aenq_enable(struct ena_com_dev *d)
-{ assert(d->running); }
+{ if (!d->running) violation("AENQ enabled on a dead admin queue"); }
 void ena_com_admin_q_comp_intr_handler(struct ena_com_dev *d)
-{ (void)d; assert(admin_live); interrupts++; }
+{
+	(void)d;
+	if (!admin_live)
+		violation("admin handler used destroyed rings");
+	interrupts++;
+}
 void ena_com_aenq_intr_handler(struct ena_com_dev *d, void *p)
-{ (void)d; (void)p; assert(admin_live); }
-void ena_quiesce(struct ena_softc *sc)
+{ (void)d; (void)p; }
+
+void
+ena_quiesce(struct ena_softc *sc)
 {
 	sc->sc_up = 0;
 	sc->sc_arpcom.ac_if.if_flags &= ~IFF_RUNNING;
-	quiesced = 1;
+	sc->sc_tick = 0;
 }
-int ena_com_dev_reset(struct ena_com_dev *d, int reason)
+
+/* An admin command: 0 when the device carried it out. */
+static int
+admin_cmd(struct ena_com_dev *d)
 {
-	(void)reason;
-	assert(quiesced && !current->sc_admin_up && !d->running);
+	if (!d->running)
+		return ENODEV;
+	if (admin_wedged) {
+		d->running = false;
+		return ETIMEDOUT;
+	}
+	if (admin_refuse)
+		return EIO;
+	return 0;
+}
+
+static int
+ena_com_destroy_io_sq(struct ena_com_dev *d, struct ena_com_io_sq *io_sq)
+{
+	int rc = admin_cmd(d);
+
+	if (rc == 0)
+		io_sq->dev_live = 0;
+	return rc;
+}
+
+static int
+ena_com_destroy_io_cq(struct ena_com_dev *d, struct ena_com_io_cq *io_cq)
+{
+	int rc = admin_cmd(d);
+
+	if (rc == 0)
+		io_cq->dev_live = 0;
+	return rc;
+}
+
+/* The device writes completions into these rings for as long as it lives. */
+static void
+ena_com_io_queue_free(struct ena_com_dev *d, struct ena_com_io_sq *io_sq,
+    struct ena_com_io_cq *io_cq)
+{
+	(void)d;
+	if ((io_sq->rings && io_sq->dev_live) ||
+	    (io_cq->rings && io_cq->dev_live))
+		violation("ring memory freed under a live device queue");
+	io_sq->rings = io_cq->rings = 0;
+}
+
+#include "hal.c"
+
+int
+ena_com_dev_reset(struct ena_com_dev *d, enum ena_regs_reset_reason_types r)
+{
+	int i;
+
+	(void)r;
+	if (current->sc_up || current->sc_admin_up || d->running)
+		violation("device reset while still in use");
 	resets++;
 	if (reset_error)
 		return reset_error;
-	dma_stopped = 1;
-	missing_admin = 0;
+	for (i = 0; i < ENA_TOTAL_NUM_QUEUES; i++)
+		d->io_sq_queues[i].dev_live = d->io_cq_queues[i].dev_live = 0;
+	admin_wedged = 0;
 	return 0;
 }
-void ena_destroy_io_queues(struct ena_softc *sc)
-{
-	(void)sc;
-	assert(dma_stopped);
-	io_live = 0;
-	frees++;
-}
-void ena_com_rss_destroy(struct ena_com_dev *d)
-{ (void)d; assert(dma_stopped); }
-void ena_com_delete_host_info(struct ena_com_dev *d)
-{ (void)d; assert(dma_stopped); }
-void ena_com_admin_destroy(struct ena_com_dev *d)
+
+void ena_com_rss_destroy(struct ena_com_dev *d) { (void)d; }
+void ena_com_delete_host_info(struct ena_com_dev *d) { (void)d; }
+void
+ena_com_admin_destroy(struct ena_com_dev *d)
 {
 	(void)d;
-	assert(dma_stopped && !current->sc_admin_up);
+	if (current->sc_admin_up || !current->sc_dev_quiesced)
+		violation("admin rings freed under a live device");
 	admin_live = 0;
 }
-int ena_admin_init(struct ena_softc *sc,
-    struct ena_com_dev_get_features_ctx *feat)
+
+int
+ena_admin_init(struct ena_softc *sc, struct ena_com_dev_get_features_ctx *feat)
 {
-	assert(!sc->sc_admin_up && !admin_live);
+	if (sc->sc_admin_up || admin_live)
+		violation("admin queue rebuilt while live");
 	admin_inits++;
 	admin_live = 1;
 	sc->sc_admin_initialized = 1;
@@ -109,126 +253,277 @@ int ena_admin_init(struct ena_softc *sc,
 		feat->dev_attr.mac_addr[0] = 1;
 	return init_error;
 }
-unsigned int ena_calc_max_io_queues(struct ena_softc *sc,
+
+unsigned int
+ena_calc_max_io_queues(struct ena_softc *sc,
     struct ena_com_dev_get_features_ctx *feat)
 { (void)feat; return sc->sc_nqueues; }
-int ena_calc_io_queue_size(struct ena_softc *sc,
+int
+ena_calc_io_queue_size(struct ena_softc *sc,
     struct ena_com_dev_get_features_ctx *feat)
 { (void)sc; (void)feat; return 0; }
-/* The old recovery submits DESTROY_SQ to a nonresponsive admin queue. */
-void ena_stop(struct ena_softc *sc) __attribute__((unused));
-void ena_stop(struct ena_softc *sc)
+
+static void
+queue_up(struct ena_com_dev *d, int qid)
 {
-	ena_quiesce(sc);
-	if (missing_admin)
-		sc->sc_ena_dev->running = false;
-	io_live = 0;
-	frees++;
+	if (d->io_sq_queues[qid].dev_live || d->io_cq_queues[qid].dev_live)
+		violation("queue %d created while the device still has it", qid);
+	if (d->io_sq_queues[qid].rings || d->io_cq_queues[qid].rings)
+		violation("queue %d created over rings never freed", qid);
+	d->io_sq_queues[qid].rings = d->io_sq_queues[qid].dev_live = 1;
+	d->io_cq_queues[qid].rings = d->io_cq_queues[qid].dev_live = 1;
 }
-int ena_init(struct ena_softc *sc)
+
+int
+ena_create_io_queues(struct ena_softc *sc)
 {
-	if (!sc->sc_ena_dev->running)
-		return ENODEV;
-	io_live = 1;
-	sc->sc_up = 1;
-	sc->sc_arpcom.ac_if.if_flags |= IFF_RUNNING;
+	struct ena_com_dev *d = sc->sc_ena_dev;
+	unsigned int i;
+
+	sc->sc_dev_quiesced = 0;
+	if (!d->running)
+		return ENXIO;
+	for (i = 0; i < sc->sc_nqueues; i++) {
+		struct ena_queue *eq = &sc->sc_queues[i];
+
+		queue_up(d, ENA_IO_TXQ_IDX(i));
+		queue_up(d, ENA_IO_RXQ_IDX(i));
+		eq->eq_tx_sq = &d->io_sq_queues[ENA_IO_TXQ_IDX(i)];
+		eq->eq_tx_cq = &d->io_cq_queues[ENA_IO_TXQ_IDX(i)];
+		eq->eq_rx_sq = &d->io_sq_queues[ENA_IO_RXQ_IDX(i)];
+		eq->eq_rx_cq = &d->io_cq_queues[ENA_IO_RXQ_IDX(i)];
+	}
 	return 0;
+}
+
+void ena_rx_fill(struct ena_queue *eq) { eq->posted = 4; }
+
+/* The device writes received frames into posted clusters while it lives. */
+void
+ena_queue_free(struct ena_softc *sc, struct ena_queue *eq, int rx_acked)
+{
+	struct ena_com_dev *d = sc->sc_ena_dev;
+	int qid = ENA_IO_RXQ_IDX(eq->eq_idx);
+
+	eq->held += eq->posted;
+	eq->posted = 0;
+	if (!rx_acked)
+		return;
+	if (eq->held && (d->io_sq_queues[qid].dev_live ||
+	    d->io_cq_queues[qid].dev_live))
+		violation("RX clusters freed under a live device queue");
+	clusters_freed += eq->held;
+	eq->held = 0;
 }
 
 #include "driver.c"
 
-void setup(struct ena_softc *sc, struct ena_com_dev *dev,
-    struct ena_queue *queues)
+static struct ena_softc sc;
+static struct ena_com_dev dev;
+static struct ena_queue queues[NQ];
+
+static int
+dev_queues(void)
 {
-	memset(sc, 0, sizeof(*sc));
-	memset(dev, 0, sizeof(*dev));
-	memset(queues, 0, 2 * sizeof(*queues));
-	current = sc;
-	sc->sc_ena_dev = dev;
-	sc->sc_queues = queues;
-	sc->sc_nqueues = 2;
-	sc->sc_admin_up = sc->sc_admin_initialized = sc->sc_up = 1;
-	sc->sc_rss_ready = 1;
-	sc->sc_arpcom.ac_if.if_flags = IFF_RUNNING | IFF_UP;
-	sc->sc_arpcom.ac_if.if_mtu = 1500;
-	dev->running = true;
-	resets = frees = admin_inits = interrupts = reset_error = init_error = 0;
-	feature_changed = 0;
-	quiesced = dma_stopped = 0;
-	missing_admin = io_live = admin_live = 1;
+	int i, n = 0;
+
+	for (i = 0; i < ENA_TOTAL_NUM_QUEUES; i++)
+		n += dev.io_sq_queues[i].dev_live || dev.io_cq_queues[i].dev_live;
+	return n;
 }
 
-int main(void)
+static int
+host_rings(void)
 {
-	struct ena_softc sc;
-	struct ena_com_dev dev;
-	struct ena_queue queues[2];
+	int i, n = 0;
 
-	setup(&sc, &dev, queues);
-	ena_reset_task(&sc);
-	if (!(sc.sc_arpcom.ac_if.if_flags & IFF_RUNNING)) {
-		fprintf(stderr, "FAIL: watchdog left the interface down after AQ timeout\n");
-		return 1;
+	for (i = 0; i < ENA_TOTAL_NUM_QUEUES; i++)
+		n += dev.io_sq_queues[i].rings || dev.io_cq_queues[i].rings;
+	return n;
+}
+
+static int
+parked(void)
+{
+	return queues[0].held + queues[1].held;
+}
+
+/* A running interface with NQ queue pairs. */
+static void
+setup(void)
+{
+	unsigned int i;
+
+	memset(&sc, 0, sizeof(sc));
+	memset(&dev, 0, sizeof(dev));
+	memset(queues, 0, sizeof(queues));
+	current = &sc;
+	sc.sc_ena_dev = &dev;
+	sc.sc_queues = queues;
+	sc.sc_nqueues = NQ;
+	for (i = 0; i < NQ; i++) {
+		queues[i].eq_idx = i;
+		sc.sc_arpcom.ac_if.if_ifqs[i] = &ifqs[i];
 	}
-	assert(resets == 1 && admin_inits == 1 && frees == 1);
-	assert(io_live && sc.sc_admin_up && !dev.polling);
-	assert(queues[0].eq_kst_resets == 1 && queues[1].eq_kst_resets == 1);
-	puts("PASS: timed-out admin queue is rebuilt before I/O restart");
+	sc.sc_admin_up = sc.sc_admin_initialized = 1;
+	sc.sc_rss_ready = 1;
+	sc.sc_arpcom.ac_if.if_flags = IFF_UP;
+	sc.sc_arpcom.ac_if.if_mtu = 1500;
+	dev.running = true;
+	admin_wedged = admin_refuse = reset_error = init_error = 0;
+	feature_changed = 0;
+	resets = admin_inits = interrupts = violations = clusters_freed = 0;
+	admin_live = 1;
+	if (ena_init(&sc) != 0 || violations != 0)
+		printf("  setup failed\n");
+}
 
-	missing_admin = 1;
-	dma_stopped = 0;
+static int
+running(void)
+{
+	return sc.sc_up && ISSET(sc.sc_arpcom.ac_if.if_flags, IFF_RUNNING);
+}
+
+static void
+result(const char *name, int ok)
+{
+	ok = ok && violations == 0;
+	printf("%s: %s\n", ok ? "PASS" : "FAIL", name);
+	if (!ok) {
+		printf("  running=%d admin_up=%u hal_running=%d quiesced=%d "
+		    "unacked=%d resets=%d admin_inits=%d dev_queues=%d "
+		    "host_rings=%d parked=%d freed=%d violations=%d\n",
+		    running(), sc.sc_admin_up, dev.running, sc.sc_dev_quiesced,
+		    sc.sc_io_unacked, resets, admin_inits, dev_queues(),
+		    host_rings(), parked(), clusters_freed, violations);
+		failed++;
+	}
+}
+
+int
+main(void)
+{
+	/* ifconfig down */
+	setup();
+	ena_stop(&sc);
+	result("down: queues destroyed, memory freed, no reset",
+	    !running() && resets == 0 && dev_queues() == 0 &&
+	    host_rings() == 0 && parked() == 0 && clusters_freed == 8 &&
+	    sc.sc_admin_up && !sc.sc_io_unacked);
+
+	setup();
+	admin_wedged = 1;
+	ena_stop(&sc);
+	result("down, admin queue not answering: device reset before "
+	    "anything is freed", !running() && resets == 1 &&
+	    dev_queues() == 0 && host_rings() == 0 && parked() == 0 &&
+	    !sc.sc_io_unacked);
+	ena_init(&sc);
+	result("up again after that: admin queue rebuilt", running() &&
+	    resets == 2 && admin_inits == 1 && dev_queues() == 4);
+
+	setup();
+	admin_refuse = 1;
+	ena_stop(&sc);
+	result("down, device refuses DESTROY: device reset before anything "
+	    "is freed", !running() && resets == 1 && dev_queues() == 0 &&
+	    host_rings() == 0 && parked() == 0);
+
+	setup();
+	admin_wedged = 1;
+	reset_error = ETIMEDOUT;
+	ena_stop(&sc);
+	result("down, device neither answers nor resets: its memory is kept",
+	    !running() && resets == 1 && dev_queues() == 4 &&
+	    host_rings() == 4 && parked() == 8 && clusters_freed == 0 &&
+	    sc.sc_io_unacked);
+	ena_init(&sc);
+	result("up while it still does not reset: stays down, memory kept",
+	    !running() && host_rings() == 4 && parked() == 8);
+	reset_error = 0;
+	ena_init(&sc);
+	result("up once it resets: old memory freed, new queues created",
+	    running() && dev_queues() == 4 && host_rings() == 4 &&
+	    parked() == 0 && clusters_freed == 8 && !sc.sc_io_unacked);
+
+	/* the HAL's part of it */
+	setup();
+	admin_wedged = 1;
+	(void)ena_com_destroy_io_queue(&dev, 0);
+	result("HAL: an unacknowledged DESTROY keeps the queue's rings",
+	    dev.io_sq_queues[0].rings && dev.io_cq_queues[0].rings);
+	admin_wedged = 0;
+	dev.running = true;
+	result("HAL: an acknowledged DESTROY frees them",
+	    ena_com_destroy_io_queue(&dev, 0) == 0 &&
+	    !dev.io_sq_queues[0].rings && !dev.io_cq_queues[0].rings);
+
+	/* watchdog recovery */
+	setup();
+	admin_wedged = 1;
 	ena_reset_task(&sc);
-	assert(resets == 2 && admin_inits == 2 && frees == 2);
-	assert(sc.sc_up && io_live && queues[0].eq_kst_resets == 2);
-	puts("PASS: repeated watchdog recovery");
+	result("recovery with a timed-out admin queue: rebuilt before I/O "
+	    "restarts", running() && resets == 1 && admin_inits == 1 &&
+	    dev_queues() == 4 && sc.sc_admin_up && !dev.polling &&
+	    queues[0].eq_kst_resets == 1 && queues[1].eq_kst_resets == 1);
+	admin_wedged = 1;
+	ena_reset_task(&sc);
+	result("repeated recovery", running() && resets == 2 &&
+	    admin_inits == 2 && queues[0].eq_kst_resets == 2);
 
-	setup(&sc, &dev, queues);
+	setup();
 	dev.running = false;
 	ena_reset_task(&sc);
-	assert(sc.sc_up && resets == 1 && admin_inits == 1);
-	puts("PASS: admin queue already marked dead");
+	result("recovery with the admin queue already marked dead",
+	    running() && resets == 1 && admin_inits == 1);
 
-	setup(&sc, &dev, queues);
+	setup();
 	reset_error = ETIMEDOUT;
 	ena_reset_task(&sc);
-	assert(!sc.sc_up && !sc.sc_admin_up && !dev.running);
-	assert(frees == 0 && io_live && admin_live && admin_inits == 0);
-	assert(sc.sc_arpcom.ac_if.if_link_state == LINK_STATE_DOWN);
-	assert(ena_intr_admin(&sc) == 0 && interrupts == 0);
+	result("failed hardware reset: memory kept, admin handler masked",
+	    !running() && !sc.sc_admin_up && !dev.running &&
+	    host_rings() == 4 && clusters_freed == 0 && admin_live &&
+	    admin_inits == 0 &&
+	    sc.sc_arpcom.ac_if.if_link_state == LINK_STATE_DOWN &&
+	    ena_intr_admin(&sc) == 0 && interrupts == 0);
 	reset_error = 0;
-	assert(ena_reset_device(&sc) == 0 && ena_init(&sc) == 0);
-	assert(sc.sc_up && resets == 2 && frees == 1);
-	puts("PASS: failed hardware reset retains DMA memory and permits retry");
+	ena_init(&sc);
+	result("retry after it: recovers", running() && resets == 2 &&
+	    clusters_freed == 8);
 
-	setup(&sc, &dev, queues);
+	setup();
 	init_error = EIO;
 	ena_reset_task(&sc);
-	assert(!sc.sc_up && !sc.sc_admin_up && !dev.running);
-	assert(!io_live && admin_live && frees == 1);
-	assert(ena_intr_admin(&sc) == 0 && interrupts == 0);
+	result("failed admin initialization: interrupt-safe until a retry",
+	    !running() && !sc.sc_admin_up && !dev.running &&
+	    dev_queues() == 0 && admin_live && ena_intr_admin(&sc) == 0 &&
+	    interrupts == 0);
 	init_error = 0;
-	assert(ena_reset_device(&sc) == 0 && ena_init(&sc) == 0);
-	assert(sc.sc_up && resets == 2 && admin_inits == 2);
-	puts("PASS: failed admin initialization remains interrupt-safe until retry");
+	ena_init(&sc);
+	result("retry after it: recovers", running() && resets == 2 &&
+	    admin_inits == 2);
 
-	setup(&sc, &dev, queues);
+	setup();
 	feature_changed = 1;
 	ena_reset_task(&sc);
-	assert(!sc.sc_up && !sc.sc_admin_up && !dev.running);
-	assert(admin_live && !io_live);
-	puts("PASS: changed device identity is rejected");
+	result("changed device identity is rejected", !running() &&
+	    !sc.sc_admin_up && !dev.running && admin_live &&
+	    dev_queues() == 0);
 
-	setup(&sc, &dev, queues);
-	sc.sc_arpcom.ac_if.if_flags &= ~IFF_RUNNING;
+	setup();
+	ena_stop(&sc);
 	ena_reset_task(&sc);
-	assert(resets == 0 && frees == 0 && admin_inits == 0);
-	puts("PASS: stale watchdog task leaves a stopped interface alone");
+	result("stale recovery request leaves a stopped interface alone",
+	    resets == 0 && admin_inits == 0 && !running());
 
-	setup(&sc, &dev, queues);
-	assert(ena_intr_admin(&sc) == 1 && interrupts == 1);
+	setup();
+	result("admin handler runs while the admin queue is up",
+	    ena_intr_admin(&sc) == 1 && interrupts == 1);
 	sc.sc_admin_up = 0;
 	admin_live = 0;
-	assert(ena_intr_admin(&sc) == 0 && interrupts == 1);
-	puts("PASS: masked admin handler never touches destroyed rings");
-	return 0;
+	result("masked admin handler never touches destroyed rings",
+	    ena_intr_admin(&sc) == 0 && interrupts == 1);
+
+	printf("failed=%d\n", failed);
+	return failed != 0;
 }

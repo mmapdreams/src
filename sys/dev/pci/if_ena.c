@@ -167,6 +167,7 @@ int	ena_device_init(struct ena_softc *,
 int	ena_admin_init(struct ena_softc *,
 	    struct ena_com_dev_get_features_ctx *);
 int	ena_reset_device(struct ena_softc *);
+int	ena_hw_reset(struct ena_softc *, enum ena_regs_reset_reason_types);
 int	ena_setup_interrupts(struct ena_softc *, struct pci_attach_args *);
 void	ena_setup_ifp(struct ena_softc *, uint8_t *);
 unsigned int ena_calc_max_io_queues(struct ena_softc *,
@@ -1290,9 +1291,13 @@ ena_init(struct ena_softc *sc)
 	if (ISSET(ifp->if_flags, IFF_RUNNING))
 		ena_stop(sc);
 
-	/* A failed recovery can be retried by bringing the interface up. */
+	/*
+	 * A failed recovery can be retried by bringing the interface up, and
+	 * a queue the device kept at the last stop has to be reset away.
+	 */
 	if (!atomic_load_int(&sc->sc_admin_up) ||
-	    !ena_com_get_admin_running_state(sc->sc_ena_dev)) {
+	    !ena_com_get_admin_running_state(sc->sc_ena_dev) ||
+	    sc->sc_io_unacked) {
 		rc = ena_reset_device(sc);
 		if (rc != 0)
 			return (rc);
@@ -1497,29 +1502,55 @@ ena_destroy_io_queues(struct ena_softc *sc)
 {
 	struct ena_com_dev *ena_dev = sc->sc_ena_dev;
 	unsigned int i;
+	int unacked = 0;
+
+	/*
+	 * Ask the device to give its queues up, unless a reset already took
+	 * them.  One it does not acknowledge is still live: the device goes
+	 * on writing completions into its rings and received frames into the
+	 * posted clusters until it is reset, so try that before anything is
+	 * freed.
+	 */
+	if (!sc->sc_dev_quiesced) {
+		for (i = 0; i < sc->sc_nqueues; i++) {
+			struct ena_queue *eq = &sc->sc_queues[i];
+
+			if (eq->eq_tx_sq != NULL && ena_com_destroy_io_queue(
+			    ena_dev, ENA_IO_TXQ_IDX(i)) == 0)
+				eq->eq_tx_sq = NULL;
+			if (eq->eq_rx_sq != NULL && ena_com_destroy_io_queue(
+			    ena_dev, ENA_IO_RXQ_IDX(i)) == 0)
+				eq->eq_rx_sq = NULL;
+			if (eq->eq_tx_sq != NULL || eq->eq_rx_sq != NULL)
+				unacked = 1;
+		}
+		if (unacked)
+			(void)ena_hw_reset(sc, ENA_REGS_RESET_ADMIN_TO);
+	}
 
 	for (i = 0; i < sc->sc_nqueues; i++) {
 		struct ena_queue *eq = &sc->sc_queues[i];
-		int rx_acked = sc->sc_dev_quiesced;
+		int rx_acked = sc->sc_dev_quiesced || eq->eq_rx_sq == NULL;
 
-		if (eq->eq_tx_sq != NULL) {
-			ena_com_destroy_io_queue(ena_dev, ENA_IO_TXQ_IDX(i));
+		if (sc->sc_dev_quiesced) {
+			if (eq->eq_tx_sq != NULL)
+				ena_com_free_io_queue(ena_dev,
+				    ENA_IO_TXQ_IDX(i));
+			if (eq->eq_rx_sq != NULL)
+				ena_com_free_io_queue(ena_dev,
+				    ENA_IO_RXQ_IDX(i));
 			eq->eq_tx_sq = NULL;
-		}
-		if (eq->eq_rx_sq != NULL) {
-			/*
-			 * The device can write into the posted RX clusters
-			 * until it acknowledges DESTROY_SQ/CQ for this queue
-			 * or a device reset.  Without either, the clusters
-			 * must not go back to the pool.
-			 */
-			if (ena_com_destroy_io_queue(ena_dev,
-			    ENA_IO_RXQ_IDX(i)) == 0)
-				rx_acked = 1;
 			eq->eq_rx_sq = NULL;
 		}
+
+		/*
+		 * Without an acknowledgement the rings stay with the HAL and
+		 * the clusters are parked, until ena_init() resets the device.
+		 */
 		ena_queue_free(sc, eq, rx_acked);
 	}
+
+	sc->sc_io_unacked = unacked && !sc->sc_dev_quiesced;
 }
 
 int
@@ -2296,6 +2327,19 @@ ena_tick(void *arg)
 	}
 
 	/*
+	 * An admin command that timed out leaves the admin queue marked dead
+	 * while the datapath runs on; nothing can be configured or torn down
+	 * through it until the device is reset.
+	 */
+	if (!ena_com_get_admin_running_state(sc->sc_ena_dev)) {
+		printf("%s: admin queue stopped, resetting\n",
+		    ENA_DEVNAME(sc));
+		if (sc->sc_reset_tq != NULL)
+			task_add(sc->sc_reset_tq, &sc->sc_reset_task);
+		return;
+	}
+
+	/*
 	 * IO-progress watchdog.  The keep-alive above rides the admin vector,
 	 * which keeps answering while an IO queue is wedged (see
 	 * ena_io_stall_analysis.md), so it cannot see a stalled ring.  Watch
@@ -2373,6 +2417,31 @@ ena_reset_task(void *arg)
 	NET_UNLOCK();
 }
 
+/*
+ * Take the admin interrupt out of use and reset the device over MMIO, which
+ * needs no admin command.  Once the device acknowledges, it owns no host
+ * memory any more; until then none of it may be freed.
+ */
+int
+ena_hw_reset(struct ena_softc *sc, enum ena_regs_reset_reason_types reason)
+{
+	struct ena_com_dev *ena_dev = sc->sc_ena_dev;
+	int error;
+
+	atomic_store_int(&sc->sc_admin_up, 0);
+	membar_sync();
+	ena_com_set_admin_polling_mode(ena_dev, true);
+	intr_barrier(sc->sc_admin_ih);
+	if (sc->sc_admin_initialized)
+		ena_com_set_admin_running_state(ena_dev, false);
+
+	error = ena_com_dev_reset(ena_dev, reason);
+	if (error == 0)
+		sc->sc_dev_quiesced = 1;
+
+	return (error);
+}
+
 int
 ena_reset_device(struct ena_softc *sc)
 {
@@ -2384,24 +2453,12 @@ ena_reset_device(struct ena_softc *sc)
 	int error;
 
 	ena_quiesce(sc);
-	atomic_store_int(&sc->sc_admin_up, 0);
-	membar_sync();
-	ena_com_set_admin_polling_mode(ena_dev, true);
-	intr_barrier(sc->sc_admin_ih);
-	if (sc->sc_admin_initialized)
-		ena_com_set_admin_running_state(ena_dev, false);
 
-	/*
-	 * DESTROY_SQ cannot recover an unresponsive admin queue.  Reset via
-	 * MMIO first, without submitting another admin command.  Do not free
-	 * any DMA memory if the device fails to acknowledge the reset.
-	 */
-	error = ena_com_dev_reset(ena_dev, ENA_REGS_RESET_GENERIC);
+	/* DESTROY_SQ cannot recover an unresponsive admin queue. */
+	error = ena_hw_reset(sc, ENA_REGS_RESET_GENERIC);
 	if (error != 0)
 		return (error);
 
-	/* Acknowledged: the device owns no host buffer any more. */
-	sc->sc_dev_quiesced = 1;
 	ena_destroy_io_queues(sc);
 	if (sc->sc_rss_ready) {
 		ena_com_rss_destroy(ena_dev);
