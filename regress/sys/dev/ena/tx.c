@@ -568,6 +568,41 @@ run_bounded(void)
 	return result("endless RX completions, bounded passes", ok);
 }
 
+/*
+ * One packet in a chain of nm mbufs on a device that takes max_bufs data
+ * buffers per packet: it goes out in at most that many, or not at all.
+ */
+static int
+run_chain(const char *name, unsigned int max_bufs, int nm, int fail,
+    int expect_defrags)
+{
+	bool ok;
+
+	setup(max_bufs, 9001);
+	defrag_fails = fail;
+	xmit(1, nm, 1400);
+	ok = consistent() && sq.most_bufs <= max_bufs &&
+	    defrags == expect_defrags && inflight() == (fail ? 0U : 1U) &&
+	    ifq.ifq_errors == (fail ? 1U : 0U);
+	return result(name, ok);
+}
+
+/*
+ * The queue stops only when a packet of the most buffers the device takes
+ * may no longer fit, and never overruns the ring.
+ */
+static int
+run_reserve(unsigned int max_bufs)
+{
+	bool ok;
+
+	setup(max_bufs, 9001);
+	xmit(RING, max_bufs, 1400);
+	ok = consistent() && ifq.ifq_oactive && sq.most_bufs == max_bufs &&
+	    sq_free() >= 0 && sq_free() < (int)max_bufs + 2;
+	return result("ring space reserved for the device limit", ok);
+}
+
 int
 main(void)
 {
@@ -584,6 +619,10 @@ main(void)
 	    0, 0);
 	failed += run_burst("600 RX buffers, one interrupt", 0, 1, 600);
 	failed += run_bounded();
-	printf("failed=%d cases=10\n", failed);
+	failed += run_chain("chain at the device limit", 4, 4, 0, 0);
+	failed += run_chain("chain longer than the device limit", 4, 10, 0, 1);
+	failed += run_chain("chain too long, m_defrag fails", 4, 10, 1, 0);
+	failed += run_reserve(4);
+	printf("failed=%d cases=14\n", failed);
 	return failed != 0;
 }
