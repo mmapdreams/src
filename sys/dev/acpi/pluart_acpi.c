@@ -103,13 +103,19 @@ pluart_acpi_attach(struct device *parent, struct device *self, void *aux)
 	sc->sc.sc_hwflags |= COM_HW_SBSA;
 
 	console = pluart_acpi_is_console(sc);
-	if (!console && pluartconsioh == 0 && sc->sc.sc_dev.dv_unit == 0) {
+	if (!console && pluartconsioh == 0 && sc->sc.sc_dev.dv_unit == 0 &&
+	    (strcmp(aaa->aaa_dev, "ARMH0061") == 0 ||
+	    (aaa->aaa_cdev != NULL &&
+	    strcmp(aaa->aaa_cdev, "ARMH0061") == 0))) {
 		/*
 		 * No serial console was set up by the early console code.
 		 * This happens on AWS Graviton (ACPI boot), where the SPCR
 		 * console UART has no ACPI namespace device, so /dev/console
 		 * would have no backing device and init(8) cannot start.
-		 * Claim this UART (unit 0) as the console.
+		 * Claim this UART (unit 0) as the console.  Only the device
+		 * matched through the HID EC2 uses may do so: an ARMH0011
+		 * UART must not take the console from a framebuffer or
+		 * from com(4).
 		 */
 		if (pluartcnattach(sc->sc.sc_iot, sc->sc_addr, B115200,
 		    TTYDEF_CFLAG) == 0)
