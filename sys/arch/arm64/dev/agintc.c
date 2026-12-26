@@ -1526,6 +1526,7 @@ agintc_send_ipi(struct cpu_info *ci, int reason)
 #define  GITS_TYPER_HCC(x)	(((x) >> 24) & 0xff)
 #define  GITS_TYPER_PTA		(1ULL << 19)
 #define  GITS_TYPER_DEVBITS(x)	(((x) >> 13) & 0x1f)
+#define  GITS_TYPER_IDBITS(x)	(((x) >> 8) & 0x1f)
 #define  GITS_TYPER_ITE_SZ(x)	(((x) >> 4) & 0xf)
 #define  GITS_TYPER_PHYS	(1ULL << 0)
 #define GITS_CBASER		0x0080
@@ -1579,7 +1580,7 @@ struct agintc_msi_device {
 	LIST_ENTRY(agintc_msi_device) md_list;
 
 	uint32_t		md_deviceid;
-	uint32_t		md_events;
+	uint8_t			*md_events;
 	struct agintc_dmamem	*md_itt;
 };
 
@@ -1613,6 +1614,7 @@ struct agintc_msi_softc {
 	size_t				sc_ctt_pgsz;
 	uint8_t				sc_cte_sz;
 	uint8_t				sc_ite_sz;
+	int				sc_evbits;
 
 	LIST_HEAD(, agintc_msi_device)	sc_msi_devices;
 
@@ -1690,6 +1692,12 @@ agintc_msi_attach(struct device *parent, struct device *self, void *aux)
 		goto unmap;
 	}
 	sc->sc_ite_sz = GITS_TYPER_ITE_SZ(typer) + 1;
+	/*
+	 * A device's translation table takes a page however few entries
+	 * it has.  Give each device the events that fit in that page.
+	 */
+	sc->sc_evbits = MIN(GITS_TYPER_IDBITS(typer) + 1,
+	    fls(PAGE_SIZE / sc->sc_ite_sz) - 1);
 	sc->sc_devbits = GITS_TYPER_DEVBITS(typer) + 1;
 	if (typer & GITS_TYPER_CIL)
 		sc->sc_cidbits = GITS_TYPER_CIDBITS(typer) + 1;
@@ -1976,14 +1984,16 @@ agintc_msi_create_device(struct agintc_msi_softc *sc, uint32_t deviceid)
 
 	md = malloc(sizeof(*md), M_DEVBUF, M_ZERO | M_WAITOK);
 	md->md_deviceid = deviceid;
+	md->md_events = malloc(howmany(1U << sc->sc_evbits, NBBY),
+	    M_DEVBUF, M_ZERO | M_WAITOK);
 	md->md_itt = agintc_dmamem_alloc(sc->sc_dmat,
-	    32 * sc->sc_ite_sz, PAGE_SIZE);
+	    (1U << sc->sc_evbits) * sc->sc_ite_sz, PAGE_SIZE);
 	LIST_INSERT_HEAD(&sc->sc_msi_devices, md, md_list);
 
 	memset(&cmd, 0, sizeof(cmd));
 	cmd.cmd = MAPD;
 	cmd.deviceid = deviceid;
-	cmd.eventid = 4;	/* size */
+	cmd.eventid = sc->sc_evbits - 1;	/* size */
 	cmd.dw2 = AGINTC_DMA_DVA(md->md_itt) | GITS_CMD_VALID;
 	agintc_msi_send_cmd(sc, &cmd);
 	agintc_msi_wait_cmd(sc);
@@ -2062,7 +2072,7 @@ agintc_intr_establish_msi(void *self, uint64_t *addr, uint64_t *data,
 	struct agintc_msi_device *md;
 	struct gits_cmd cmd;
 	uint32_t deviceid = *data;
-	uint32_t eventid;
+	uint32_t eventid, nevents = 1U << sc->sc_evbits;
 	int i, hwcpu;
 
 	if (ci == NULL)
@@ -2073,16 +2083,18 @@ agintc_intr_establish_msi(void *self, uint64_t *addr, uint64_t *data,
 	if (md == NULL)
 		return NULL;
 
-	eventid = *addr;
-	if (eventid > 0 && (md->md_events & (1U << eventid)))
+	if (*addr >= nevents)
 		return NULL;
-	for (; eventid < 32; eventid++) {
-		if ((md->md_events & (1U << eventid)) == 0) {
-			md->md_events |= (1U << eventid);
+	eventid = *addr;
+	if (eventid > 0 && isset(md->md_events, eventid))
+		return NULL;
+	for (; eventid < nevents; eventid++) {
+		if (isclr(md->md_events, eventid)) {
+			setbit(md->md_events, eventid);
 			break;
 		}
 	}
-	if (eventid >= 32)
+	if (eventid >= nevents)
 		return NULL;
 
 	for (i = 0; i < agintc_sc->sc_nlpi; i++) {
@@ -2139,7 +2151,7 @@ agintc_intr_disestablish_msi(void *cookie)
 
 	md = agintc_msi_find_device(li->li_msic, li->li_deviceid);
 	if (md != NULL)
-		md->md_events &= ~(1U << li->li_eventid);
+		clrbit(md->md_events, li->li_eventid);
 
 	free(li, M_DEVBUF, sizeof(*li));
 	*(void **)cookie = NULL;
