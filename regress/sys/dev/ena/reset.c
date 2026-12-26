@@ -22,6 +22,13 @@ typedef uint16_t u16;
 #define IFF_UP 1
 #define IFF_RUNNING 2
 #define LINK_STATE_DOWN 2
+#define LINK_STATE_UP 4
+#define LINK_STATE_FULL_DUPLEX 6
+#define IFM_AVALID 1
+#define IFM_ACTIVE 2
+#define IFM_ETHER 0x100
+#define IFM_AUTO 0
+#define NET_ASSERT_LOCKED() ((void)0)
 #define ISSET(v, f) ((v) & (f))
 #define SET(v, f) ((v) |= (f))
 #define ENA_DEVNAME(sc) "ena-test"
@@ -54,7 +61,9 @@ struct ifnet {
 	int if_flags, if_link_state;
 	unsigned int if_mtu;
 	struct ifqueue *if_ifqs[NQ];
+	void *if_softc;
 };
+struct ifmediareq { int ifm_status, ifm_active; };
 struct ena_queue {
 	unsigned int eq_idx, eq_rx_ring_size, eq_kst_resets;
 	struct ena_com_io_sq *eq_tx_sq, *eq_rx_sq;
@@ -72,6 +81,7 @@ struct ena_softc {
 	unsigned int sc_admin_up;
 	int sc_admin_initialized, sc_rss_ready, sc_up, sc_dev_quiesced;
 	int sc_io_unacked, sc_tick;
+	int sc_link_state, sc_link_pending, sc_recover;
 	uint64_t sc_keep_alive_ts;
 	void *sc_admin_ih;
 };
@@ -111,6 +121,9 @@ int ena_hw_reset(struct ena_softc *, enum ena_regs_reset_reason_types);
 int ena_reset_device(struct ena_softc *);
 void ena_reset_task(void *);
 int ena_intr_admin(void *);
+void ena_link_update(struct ena_softc *);
+void ena_link_task(void *);
+void ena_media_status(struct ifnet *, struct ifmediareq *);
 
 int splnet(void) { return 0; }
 void splx(int s) { (void)s; }
@@ -369,6 +382,7 @@ setup(void)
 	sc.sc_rss_ready = 1;
 	sc.sc_arpcom.ac_if.if_flags = IFF_UP;
 	sc.sc_arpcom.ac_if.if_mtu = 1500;
+	sc.sc_arpcom.ac_if.if_softc = &sc;
 	dev.running = true;
 	admin_wedged = admin_refuse = reset_error = init_error = 0;
 	feature_changed = 0;
@@ -376,6 +390,25 @@ setup(void)
 	admin_live = 1;
 	if (ena_init(&sc) != 0 || violations != 0)
 		printf("  setup failed\n");
+}
+
+/* The device announces its link; the admin handler queues the link task. */
+static void
+link_event(int state)
+{
+	sc.sc_link_pending = state;
+	ena_link_task(&sc);
+}
+
+/* What ifconfig shows as "status: active". */
+static int
+active(void)
+{
+	struct ifmediareq ifmr;
+
+	ena_media_status(&sc.sc_arpcom.ac_if, &ifmr);
+	return (ifmr.ifm_status & IFM_ACTIVE) != 0 &&
+	    sc.sc_arpcom.ac_if.if_link_state == LINK_STATE_FULL_DUPLEX;
 }
 
 static int
@@ -490,6 +523,24 @@ main(void)
 	ena_init(&sc);
 	result("retry after it: recovers", running() && resets == 2 &&
 	    clusters_freed == 8);
+
+	/* link state across a failed recovery */
+	setup();
+	link_event(LINK_STATE_FULL_DUPLEX);
+	result("link up is reported", active());
+	reset_error = ETIMEDOUT;
+	ena_reset_task(&sc);
+	result("failed recovery: link and media report down", !active() &&
+	    sc.sc_arpcom.ac_if.if_link_state == LINK_STATE_DOWN &&
+	    sc.sc_link_state == LINK_STATE_DOWN);
+	link_event(LINK_STATE_FULL_DUPLEX);
+	result("a link event while it is failed does not raise the link",
+	    !active() &&
+	    sc.sc_arpcom.ac_if.if_link_state == LINK_STATE_DOWN);
+	reset_error = 0;
+	ena_init(&sc);
+	result("retry that works: link reported up again", running() &&
+	    active());
 
 	setup();
 	init_error = EIO;
