@@ -26,6 +26,10 @@ enum { SIOCSIFADDR = 1, SIOCSIFFLAGS, SIOCSIFMTU, SIOCGIFMEDIA, SIOCSIFMEDIA,
 #define ENA_TX_STALL_TICKS 6
 #define ENA_RECOVER_MAX_SHIFT 6
 #define ENA_MIN_MTU 128
+#define PCI_ID_REG 0
+#define PCI_COMMAND_STATUS_REG 4
+#define PCI_COMMAND_MEM_ENABLE 2
+#define DEVICE_ID 0xec201d0fU
 #define ETHER_ADDR_LEN 6
 #define IFF_UP 1
 #define IFF_RUNNING 2
@@ -99,6 +103,8 @@ struct ena_softc {
 	struct timeout sc_tick;
 	uint64_t sc_keep_alive_ts, sc_keep_alive_timeout;
 	void *sc_admin_ih, *sc_reset_tq;
+	int sc_pc, sc_tag;
+	uint32_t sc_pci_id;
 };
 struct ena_com_dev_get_features_ctx {
 	struct { unsigned char mac_addr[6]; unsigned int max_mtu; } dev_attr;
@@ -108,6 +114,8 @@ struct ena_com_dev_get_features_ctx {
 /* What the device does. */
 static int admin_wedged;	/* admin commands are never completed */
 static int admin_refuse;	/* DESTROY is answered with an error */
+static int dev_gone;		/* taken off the bus */
+static int dev_unconfigured;	/* put back, memory decoding off */
 static int reset_error, init_error, feature_changed;
 /* What happened. */
 static int resets, admin_inits, interrupts, violations, failed;
@@ -135,6 +143,7 @@ int ena_init(struct ena_softc *);
 void ena_stop(struct ena_softc *);
 void ena_destroy_io_queues(struct ena_softc *);
 int ena_hw_reset(struct ena_softc *, enum ena_regs_reset_reason_types);
+int ena_dev_present(struct ena_softc *);
 int ena_reset_device(struct ena_softc *);
 void ena_reset_task(void *);
 int ena_intr_admin(void *);
@@ -152,6 +161,16 @@ void atomic_store_int(unsigned int *p, unsigned int v) { *p = v; }
 void intr_barrier(void *p) { (void)p; }
 void if_link_state_change(struct ifnet *p) { (void)p; }
 uint64_t getnsecuptime(void) { return now_ns; }
+uint32_t
+pci_conf_read(int pc, int tag, int reg)
+{
+	(void)pc; (void)tag;
+	if (dev_gone)
+		return 0xffffffffU;
+	if (reg == PCI_COMMAND_STATUS_REG)
+		return dev_unconfigured ? 0 : PCI_COMMAND_MEM_ENABLE;
+	return DEVICE_ID;
+}
 void timeout_add_sec(struct timeout *t, int s) { t->armed = 1; t->delay = s; }
 void timeout_del(struct timeout *t) { t->armed = 0; }
 void task_add(void *tq, int *t) { (void)tq; (void)t; task_pending = 1; }
@@ -258,8 +277,8 @@ ena_com_dev_reset(struct ena_com_dev *d, enum ena_regs_reset_reason_types r)
 	if (current->sc_up || current->sc_admin_up || d->running)
 		violation("device reset while still in use");
 	resets++;
-	if (reset_error)
-		return reset_error;
+	if (reset_error || dev_gone || dev_unconfigured)
+		return reset_error ? reset_error : ETIMEDOUT;
 	for (i = 0; i < ENA_TOTAL_NUM_QUEUES; i++)
 		d->io_sq_queues[i].dev_live = d->io_cq_queues[i].dev_live = 0;
 	admin_wedged = 0;
@@ -413,6 +432,8 @@ setup(void)
 	sc.sc_arpcom.ac_if.if_hardmtu = 9000;
 	sc.sc_arpcom.ac_if.if_softc = &sc;
 	sc.sc_reset_tq = &sc;
+	sc.sc_pci_id = DEVICE_ID;
+	dev_gone = dev_unconfigured = 0;
 	task_pending = 0;
 	now_ns = 0;
 	dev.running = true;
@@ -646,6 +667,27 @@ main(void)
 	reset_error = 0;
 	advance(10);
 	result("and comes up by itself once the device answers", running());
+
+	/* the device is taken off the bus */
+	setup();
+	link_event(LINK_STATE_FULL_DUPLEX);
+	dev_gone = 1;
+	advance(3);
+	result("device leaves the bus: noticed, link down, registers left "
+	    "alone", !running() && !active() && resets == 0 &&
+	    sc.sc_recover);
+	advance(600);
+	result("while it is gone: still no register access", resets == 0 &&
+	    !running());
+	dev_gone = 0;
+	dev_unconfigured = 1;
+	advance(600);
+	result("a device put back unconfigured: registers still left alone",
+	    resets == 0 && !running() && !active());
+	dev_unconfigured = 0;
+	advance(70);
+	result("device is back and decoding: recovered", running() &&
+	    active() && resets == 1);
 
 	setup();
 	init_error = EIO;

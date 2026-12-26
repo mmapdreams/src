@@ -210,6 +210,7 @@ struct ena_softc {
 
 	pci_chipset_tag_t	 sc_pc;
 	pcitag_t		 sc_tag;
+	pcireg_t		 sc_pci_id;	/* what PCI_ID_REG read at attach */
 	pci_intr_handle_t	 sc_ih_handle;
 
 	/* BAR0 register window, wrapped for the HAL. */

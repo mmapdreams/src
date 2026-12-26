@@ -67,6 +67,13 @@ ena_com_admin_init(struct ena_com_dev *d, int *h)
 	return 0;
 }
 
+static int
+ena_dev_present(struct ena_softc *sc)
+{
+	(void)sc;
+	return 1;
+}
+
 static bool
 ena_com_get_admin_running_state(struct ena_com_dev *d)
 {

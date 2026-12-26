@@ -168,6 +168,7 @@ int	ena_admin_init(struct ena_softc *,
 	    struct ena_com_dev_get_features_ctx *);
 int	ena_reset_device(struct ena_softc *);
 int	ena_hw_reset(struct ena_softc *, enum ena_regs_reset_reason_types);
+int	ena_dev_present(struct ena_softc *);
 int	ena_setup_interrupts(struct ena_softc *, struct pci_attach_args *);
 void	ena_setup_ifp(struct ena_softc *, uint8_t *);
 unsigned int ena_calc_max_io_queues(struct ena_softc *,
@@ -417,6 +418,7 @@ ena_attach(struct device *parent, struct device *self, void *aux)
 
 	sc->sc_pc = pa->pa_pc;
 	sc->sc_tag = pa->pa_tag;
+	sc->sc_pci_id = pa->pa_id;
 	sc->sc_dmat = pa->pa_dmat;
 	sc->sc_link_state = LINK_STATE_UNKNOWN;
 
@@ -1307,6 +1309,11 @@ ena_init(struct ena_softc *sc)
 
 	if (ISSET(ifp->if_flags, IFF_RUNNING))
 		ena_stop(sc);
+
+	if (!ena_dev_present(sc)) {
+		rc = ENXIO;
+		goto fail;
+	}
 
 	/*
 	 * A failed recovery can be retried by bringing the interface up, and
@@ -2348,6 +2355,17 @@ ena_tick(void *arg)
 		return;
 	}
 
+	/*
+	 * A device taken off the bus raises no event, and it need not have
+	 * negotiated keep-alives for their absence to be noticed.
+	 */
+	if (!ena_dev_present(sc)) {
+		printf("%s: device has left the bus\n", ENA_DEVNAME(sc));
+		if (sc->sc_reset_tq != NULL)
+			task_add(sc->sc_reset_tq, &sc->sc_reset_task);
+		return;
+	}
+
 	/* Keep-alive deadline from ena_admin_init; 0 disables it. */
 	now = getnsecuptime();
 	timeout = sc->sc_keep_alive_ts + sc->sc_keep_alive_timeout;
@@ -2451,7 +2469,12 @@ ena_reset_task(void *arg)
 			for (i = 0; i < sc->sc_nqueues; i++)
 				sc->sc_queues[i].eq_kst_resets++;
 		}
-		error = ena_reset_device(sc);
+		if (!ena_dev_present(sc)) {
+			/* Nothing to reset, and nothing writing to memory. */
+			ena_quiesce(sc);
+			error = ENXIO;
+		} else
+			error = ena_reset_device(sc);
 		if (error != 0)
 			ena_recover_later(sc, error);
 		else if (ena_init(sc) == 0) {
@@ -2465,6 +2488,22 @@ ena_reset_task(void *arg)
 	}
 	splx(s);
 	NET_UNLOCK();
+}
+
+/*
+ * A device that has been taken off the bus reads back all ones, and one
+ * put back at the same address later arrives unconfigured, with memory
+ * decoding off.  Either way its registers time out one by one if asked,
+ * so ask the bus instead.
+ */
+int
+ena_dev_present(struct ena_softc *sc)
+{
+	if (pci_conf_read(sc->sc_pc, sc->sc_tag, PCI_ID_REG) != sc->sc_pci_id)
+		return (0);
+
+	return (ISSET(pci_conf_read(sc->sc_pc, sc->sc_tag,
+	    PCI_COMMAND_STATUS_REG), PCI_COMMAND_MEM_ENABLE) != 0);
 }
 
 /*
