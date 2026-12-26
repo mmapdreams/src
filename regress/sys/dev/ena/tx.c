@@ -12,6 +12,7 @@
 #define ENA_PKT_MAX_BUFS 19
 #define ENA_TX_CLEANUP_BUDGET 128
 #define ENA_RX_CLEANUP_BUDGET 256
+#define ENA_CLEANUP_PASSES 8
 #define ENA_MAX_FRAME_LEN 9216
 #define ENA_TX_RING_IDX_NEXT(idx, size) (((idx) + 1) & ((size) - 1))
 #define ENA_COM_TRY_AGAIN (-1)
@@ -531,6 +532,42 @@ run_bad(const char *name, int sent, int reaped, int id)
 	return result(name, ok);
 }
 
+/*
+ * One interrupt, then silence: the device does not signal again for what
+ * the handler leaves in the completion queues, so nothing may be left.
+ */
+static int
+run_burst(const char *name, int packets, int with_meta, int rx)
+{
+	unsigned int sent;
+	bool ok;
+
+	setup(ENA_PKT_MAX_BUFS, 9001);
+	meta_descs = with_meta;
+	xmit(packets, 1, 100);
+	sent = inflight();
+	complete(sent);
+	rx_pending = rx;
+	ok = ena_intr_queue(&eq) == (sent > 0 || rx > 0);
+	ok = ok && cq.head == cq.count && inflight() == 0 && consistent() &&
+	    rx_pending == 0 && cq.unmasks == 1 && !ifq.ifq_oactive;
+	return result(name, ok);
+}
+
+/* Completions that never stop arriving must not keep the handler. */
+static int
+run_bounded(void)
+{
+	bool ok;
+
+	setup(ENA_PKT_MAX_BUFS, 9001);
+	rx_pending = 1 << 30;
+	ena_intr_queue(&eq);
+	ok = rx_passes >= RING / ENA_RX_CLEANUP_BUDGET && rx_passes <= 64 &&
+	    cq.unmasks == 1;
+	return result("endless RX completions, bounded passes", ok);
+}
+
 int
 main(void)
 {
@@ -541,6 +578,12 @@ main(void)
 	failed += run_bad("completion for a slot never used", 8, 4, 500);
 	failed += run_bad("out-of-range completion", 8, 4, RING);
 	failed += run_bad("corrupted completion", 8, 4, -1);
-	printf("failed=%d cases=5\n", failed);
+	failed += run_burst("interrupt with nothing pending", 0, 1, 0);
+	failed += run_burst("300 TX completions, one interrupt", 300, 1, 0);
+	failed += run_burst("full TX ring completed, one interrupt", 2 * RING,
+	    0, 0);
+	failed += run_burst("600 RX buffers, one interrupt", 0, 1, 600);
+	failed += run_bounded();
+	printf("failed=%d cases=10\n", failed);
 	return failed != 0;
 }

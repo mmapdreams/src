@@ -2388,13 +2388,22 @@ ena_intr_queue(void *arg)
 	struct ena_queue *eq = arg;
 	struct ena_softc *sc = eq->eq_sc;
 	struct ena_eth_io_intr_reg intr_reg;
-	int work = 0;
+	int rx, tx, pass, work = 0;
 
 	if (!sc->sc_up)
 		return (0);
 
-	work |= ena_rxeof(eq);
-	work |= ena_txeof(eq);
+	/*
+	 * The device raises the vector for new completions only, so what a
+	 * budgeted pass leaves behind has to be reaped before unmasking.
+	 */
+	for (pass = 0; pass < ENA_CLEANUP_PASSES; pass++) {
+		rx = ena_rxeof(eq);
+		tx = ena_txeof(eq);
+		work |= rx | tx;
+		if (rx < ENA_RX_CLEANUP_BUDGET && tx < ENA_TX_CLEANUP_BUDGET)
+			break;
+	}
 
 	/*
 	 * Rearm the vector on the TX completion queue: each queue has its own
