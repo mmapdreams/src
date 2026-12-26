@@ -26,7 +26,10 @@ struct ena_softc {
 
 static char console[256];
 
-static int
+/* Not static: the driver code below may have no printf() to redirect. */
+int model_printf(const char *, ...);
+
+int
 model_printf(const char *fmt, ...)
 {
 	size_t len = strlen(console);
@@ -206,6 +209,44 @@ bufs_cases(bool use_ext)
 	bufs_case(use_ext, 0xffff, ENA_PKT_MAX_BUFS);
 }
 
+/*
+ * Sizing runs at every reset, away from the attach line, so it must not
+ * print; the ring sizes it leaves are all its caller has to go on.
+ */
+static void
+silent_case(bool use_ext, uint32_t depth, bool usable, unsigned int size)
+{
+	char name[64];
+	const char *p;
+	int rc;
+
+	device(use_ext, 8, depth);
+	sc.sc_tx_ring_size = sc.sc_rx_ring_size = 0xdead;
+	rc = ena_calc_io_queue_size(&sc, &feat);
+	snprintf(name, sizeof(name), "depth %u sized quietly", depth);
+	verdict(name, console[0] != '\0' || (rc == 0) != usable ||
+	    sc.sc_tx_ring_size != size || sc.sc_rx_ring_size != size);
+	printf(" rc=%d tx=%u rx=%u console=\"", rc, sc.sc_tx_ring_size,
+	    sc.sc_rx_ring_size);
+	for (p = console; *p != '\0'; p++) {
+		if (*p == '\n')
+			printf("\\n");
+		else
+			putchar(*p);
+	}
+	printf("\" expected=%s %u/%u \"\"\n", usable ? "accepted" : "refused",
+	    size, size);
+}
+
+static void
+silent_cases(bool use_ext)
+{
+	silent_case(use_ext, 1024, true, 1024);
+	silent_case(use_ext, 512, true, 512);
+	silent_case(use_ext, 128, false, 128);
+	silent_case(use_ext, 0, false, 0);
+}
+
 int
 main(void)
 {
@@ -213,6 +254,8 @@ main(void)
 	llq_cases(false);
 	bufs_cases(true);
 	bufs_cases(false);
+	silent_cases(true);
+	silent_cases(false);
 	printf("failed=%d cases=%d\n", failed, cases);
 	return failed != 0;
 }

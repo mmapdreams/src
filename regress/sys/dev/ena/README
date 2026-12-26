@@ -50,5 +50,7 @@ the queue count follow the device's LLQ limits when LLQ placement is in
 use and its host-memory limits when it is not, and that the number of
 data buffers allowed in one TX packet follows the device's per-packet
 descriptor limit, for both the extended and the legacy queue feature.
+Sizing must print nothing, because it also runs at every reset, and must
+leave the refused ring sizes behind for attach to report.
 
 	sh regress/sys/dev/ena/config.sh sys/dev/pci/if_ena.c
