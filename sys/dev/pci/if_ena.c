@@ -1377,11 +1377,16 @@ ena_init(struct ena_softc *sc)
 		printf("%s: failed to set device MTU %u\n", ENA_DEVNAME(sc),
 		    ifp->if_mtu);
 
-	/* Prime the RX rings before enabling the datapath. */
+	/*
+	 * Fill the RX rings before enabling the datapath, and keep them
+	 * full: the low watermark is the ring.  The device of an m9g
+	 * instance passes nothing from the network to a 1024 entry ring
+	 * that holds 256 buffers or fewer.
+	 */
 	for (i = 0; i < sc->sc_nqueues; i++) {
 		struct ena_queue *eq = &sc->sc_queues[i];
 
-		if_rxr_init(&eq->eq_rx_ring, ENA_RX_RING_LWM,
+		if_rxr_init(&eq->eq_rx_ring, eq->eq_rx_ring_size - 1,
 		    eq->eq_rx_ring_size - 1);
 		mtx_enter(&eq->eq_rx_mtx);
 		ena_rx_fill(eq);

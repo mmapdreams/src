@@ -23,7 +23,6 @@ enum { SIOCSIFADDR = 1, SIOCSIFFLAGS, SIOCSIFMTU, SIOCGIFMEDIA, SIOCSIFMEDIA,
 #define ENA_IO_RXQ_IDX(q) (2 * (q) + 1)
 #define ENA_COM_INVAL EINVAL
 #define ENA_COM_TRY_AGAIN (-1)
-#define ENA_RX_RING_LWM 64
 #define ENA_TX_STALL_TICKS 6
 #define ENA_RECOVER_MAX_SHIFT 6
 #define ENA_MIN_MTU 128
@@ -74,7 +73,7 @@ struct ena_com_dev {
 };
 struct ena_eth_io_intr_reg { int unused; };
 struct ifqueue { int unused; };
-struct if_rxring { int unused; };
+struct if_rxring { int lwm, hwm; };
 struct mutex { int unused; };
 struct timeout { int armed, delay; };
 struct device { int unused; };
@@ -208,7 +207,7 @@ int ena_rxrinfo(struct ena_softc *s, struct if_rxrinfo *r)
 { (void)s; (void)r; return 0; }
 void mtx_enter(struct mutex *m) { (void)m; }
 void mtx_leave(struct mutex *m) { (void)m; }
-void if_rxr_init(struct if_rxring *r, int l, int h) { (void)r; (void)l; (void)h; }
+void if_rxr_init(struct if_rxring *r, int l, int h) { r->lwm = l; r->hwm = h; }
 void ifq_clr_oactive(struct ifqueue *q) { (void)q; }
 void ifq_restart(struct ifqueue *q) { (void)q; }
 void ena_com_update_intr_reg(struct ena_eth_io_intr_reg *r, int a, int b,
@@ -459,6 +458,7 @@ setup(void)
 	sc.sc_nqueues = NQ;
 	for (i = 0; i < NQ; i++) {
 		queues[i].eq_idx = i;
+		queues[i].eq_rx_ring_size = 1024;
 		sc.sc_arpcom.ac_if.if_ifqs[i] = &ifqs[i];
 	}
 	sc.sc_admin_up = sc.sc_admin_initialized = 1;
@@ -552,9 +552,27 @@ result(const char *name, int ok)
 	}
 }
 
+/* The low watermark of every RX ring is the whole ring. */
+static int
+rings_kept_full(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < NQ; i++) {
+		if (queues[i].eq_rx_ring.lwm != 1023 ||
+		    queues[i].eq_rx_ring.hwm != 1023)
+			return 0;
+	}
+	return 1;
+}
+
 int
 main(void)
 {
+	/* bring-up */
+	setup();
+	result("up: the RX rings are kept full", rings_kept_full());
+
 	/* ifconfig down */
 	setup();
 	ena_stop(&sc);
