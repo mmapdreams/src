@@ -80,10 +80,6 @@
 #define ENA_TX_STALL_TICKS	6
 #define ENA_RECOVER_MAX_SHIFT	6	/* retry a failed recovery every 64s */
 
-#define ENA_RX_REFILL_THRESH_DIVIDER	8
-
-#define ENA_ADMIN_MSIX_VEC	1	/* vector 0 == admin + AENQ */
-
 #define ENA_MAX_FRAME_LEN	9216
 #define ENA_MIN_MTU		128
 
@@ -99,22 +95,6 @@
 
 #define ENA_DEVNAME(sc)		((sc)->sc_dev.dv_xname)
 
-/*
- * Coherent DMA chunk used for admin/AENQ/IO descriptor rings.  Mirrors the
- * mcx/vmx <drv>_dmamem helper.  ena-com fills its own ena_mem_handle_t via
- * ena_dma_alloc(); this struct is for rings the glue owns directly.
- */
-struct ena_dmamem {
-	bus_dmamap_t		edm_map;
-	bus_dma_segment_t	edm_seg;
-	size_t			edm_size;
-	caddr_t			edm_kva;
-};
-#define ENA_DMA_MAP(_edm)	((_edm)->edm_map)
-#define ENA_DMA_DVA(_edm)	((_edm)->edm_map->dm_segs[0].ds_addr)
-#define ENA_DMA_KVA(_edm)	((void *)(_edm)->edm_kva)
-#define ENA_DMA_LEN(_edm)	((_edm)->edm_size)
-
 /* Per-slot software state for a TX descriptor. */
 struct ena_tx_buf {
 	struct mbuf		*etx_mbuf;
@@ -127,7 +107,6 @@ struct ena_tx_buf {
 struct ena_rx_buf {
 	struct mbuf		*erx_mbuf;
 	bus_dmamap_t		 erx_map;
-	struct ena_com_buf	 erx_buf;
 };
 
 struct ena_softc;
@@ -213,7 +192,6 @@ struct ena_softc {
 	pci_chipset_tag_t	 sc_pc;
 	pcitag_t		 sc_tag;
 	pcireg_t		 sc_pci_id;	/* what PCI_ID_REG read at attach */
-	pci_intr_handle_t	 sc_ih_handle;
 
 	/* BAR0 register window, wrapped for the HAL. */
 	struct ena_bus		 sc_bus;

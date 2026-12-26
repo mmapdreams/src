@@ -60,7 +60,6 @@
  */
 
 #include "bpfilter.h"
-#include "vlan.h"
 #include "kstat.h"
 
 #include <sys/param.h>
@@ -187,7 +186,6 @@ int	ena_init(struct ena_softc *);
 void	ena_stop(struct ena_softc *);
 void	ena_quiesce(struct ena_softc *);
 void	ena_start(struct ifqueue *);
-void	ena_watchdog(struct ifnet *);
 int	ena_media_change(struct ifnet *);
 void	ena_media_status(struct ifnet *, struct ifmediareq *);
 int	ena_rxrinfo(struct ena_softc *, struct if_rxrinfo *);
@@ -214,11 +212,6 @@ void	ena_reset_task(void *);
 void	ena_link_task(void *);
 void	ena_link_update(struct ena_softc *);
 void	ena_recover_later(struct ena_softc *, int);
-
-/* dmamem helper for glue-owned rings */
-int	ena_dmamem_alloc(struct ena_softc *, struct ena_dmamem *,
-	    bus_size_t, u_int);
-void	ena_dmamem_free(struct ena_softc *, struct ena_dmamem *);
 
 #if NKSTAT > 0
 /* per-queue statistics (kstat) */
@@ -306,52 +299,6 @@ void
 ena_rss_key_fill(void *key, size_t size)
 {
 	stoeplitz_to_key(key, size);
-}
-
-/* ------------------------------------------------------------------------ *
- * glue-owned coherent ring allocation
- * ------------------------------------------------------------------------ */
-
-int
-ena_dmamem_alloc(struct ena_softc *sc, struct ena_dmamem *edm, bus_size_t size,
-    u_int align)
-{
-	int nseg;
-
-	edm->edm_size = size;
-
-	if (bus_dmamap_create(sc->sc_dmat, size, 1, size, 0,
-	    BUS_DMA_WAITOK | BUS_DMA_ALLOCNOW | BUS_DMA_64BIT,
-	    &edm->edm_map) != 0)
-		return (1);
-	if (bus_dmamem_alloc(sc->sc_dmat, size, align, 0, &edm->edm_seg, 1,
-	    &nseg, BUS_DMA_WAITOK | BUS_DMA_ZERO | BUS_DMA_64BIT) != 0)
-		goto destroy;
-	if (bus_dmamem_map(sc->sc_dmat, &edm->edm_seg, nseg, size,
-	    &edm->edm_kva, BUS_DMA_WAITOK | BUS_DMA_COHERENT) != 0)
-		goto free;
-	if (bus_dmamap_load(sc->sc_dmat, edm->edm_map, edm->edm_kva, size,
-	    NULL, BUS_DMA_WAITOK) != 0)
-		goto unmap;
-
-	return (0);
-
-unmap:
-	bus_dmamem_unmap(sc->sc_dmat, edm->edm_kva, size);
-free:
-	bus_dmamem_free(sc->sc_dmat, &edm->edm_seg, 1);
-destroy:
-	bus_dmamap_destroy(sc->sc_dmat, edm->edm_map);
-	return (1);
-}
-
-void
-ena_dmamem_free(struct ena_softc *sc, struct ena_dmamem *edm)
-{
-	bus_dmamap_unload(sc->sc_dmat, edm->edm_map);
-	bus_dmamem_unmap(sc->sc_dmat, edm->edm_kva, edm->edm_size);
-	bus_dmamem_free(sc->sc_dmat, &edm->edm_seg, 1);
-	bus_dmamap_destroy(sc->sc_dmat, edm->edm_map);
 }
 
 /* ------------------------------------------------------------------------ *
@@ -1170,7 +1117,6 @@ ena_setup_ifp(struct ena_softc *sc, uint8_t *mac)
 	ifp->if_xflags = IFXF_MPSAFE;
 	ifp->if_ioctl = ena_ioctl;
 	ifp->if_qstart = ena_start;
-	ifp->if_watchdog = ena_watchdog;
 	ifp->if_hardmtu = sc->sc_max_mtu;
 	/*
 	 * TX checksum offload.  The device places an offloaded checksum only
@@ -1994,9 +1940,6 @@ ena_rxeof(struct ena_queue *eq)
 			done++;
 		}
 
-		if (mh == NULL)
-			break;
-
 		/*
 		 * RX checksum results.  The L4 result only means something
 		 * for an unfragmented TCP or UDP packet the device checked.
@@ -2558,15 +2501,6 @@ ena_tick(void *arg)
 	}
 
 	timeout_add_sec(&sc->sc_tick, 1);
-}
-
-void
-ena_watchdog(struct ifnet *ifp)
-{
-	/*
-	 * Unused: if_timer is never armed.  IO-queue liveness (TX-progress)
-	 * and the keep-alive AENQ are both checked from ena_tick() at 1Hz.
-	 */
 }
 
 /*

@@ -139,12 +139,6 @@ ena_start(struct ifqueue *ifq)
 	(void)ifq;
 }
 
-static void
-ena_watchdog(struct ifnet *ifp)
-{
-	(void)ifp;
-}
-
 /* As ether_ifattach() in sys/net/if_ethersubr.c treats the two MTUs. */
 static void
 ether_ifattach(struct ifnet *ifp)
