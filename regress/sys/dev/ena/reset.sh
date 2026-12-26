@@ -11,6 +11,7 @@ awk '
 /^ena_stop\(struct ena_softc \*sc\)/ { print "void"; copy = 1 }
 /^ena_destroy_io_queues\(struct ena_softc \*sc\)/ { print "void"; copy = 1 }
 /^ena_hw_reset\(struct ena_softc \*sc,/ { print "int"; copy = 1 }
+/^ena_dev_present\(struct ena_softc \*sc\)/ { print "int"; copy = 1 }
 /^ena_reset_task\(void \*arg\)/ { print "void"; copy = 1 }
 /^ena_reset_device\(struct ena_softc \*sc\)/ { print "int"; copy = 1 }
 /^ena_intr_admin\(void \*arg\)/ { print "int"; copy = 1 }
