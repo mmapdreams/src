@@ -442,6 +442,7 @@ ena_attach(struct device *parent, struct device *self, void *aux)
 	 */
 	sc->sc_max_mtu = feat.dev_attr.max_mtu;
 	sc->sc_tx_offload_cap = feat.offload.tx;
+	memcpy(sc->sc_dev_enaddr, feat.dev_attr.mac_addr, ETHER_ADDR_LEN);
 	sc->sc_max_io_queues = ena_calc_max_io_queues(sc, &feat);
 
 	if (ena_calc_io_queue_size(sc, &feat) != 0)
@@ -2564,8 +2565,12 @@ ena_reset_device(struct ena_softc *sc)
 	if (error != 0)
 		goto fail;
 
-	/* Existing ifqueues and advertised capabilities must still fit. */
-	if (memcmp(feat.dev_attr.mac_addr, sc->sc_arpcom.ac_enaddr,
+	/*
+	 * It must still be the device that attached, and the existing
+	 * ifqueues and advertised capabilities must still fit.  ac_enaddr is
+	 * not that device's address once the lladdr has been changed.
+	 */
+	if (memcmp(feat.dev_attr.mac_addr, sc->sc_dev_enaddr,
 	    ETHER_ADDR_LEN) != 0 || feat.dev_attr.max_mtu < ifp->if_mtu ||
 	    (feat.offload.tx & sc->sc_tx_offload_cap) != sc->sc_tx_offload_cap ||
 	    ena_calc_max_io_queues(sc, &feat) < sc->sc_nqueues) {
