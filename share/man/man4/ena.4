@@ -1,6 +1,6 @@
 .\"	$OpenBSD$
 .\"
-.\" Copyright (c) 2024 The OpenBSD project
+.\" Copyright (c) 2024 mmap <mmapdreams@users.noreply.github.com>
 .\"
 .\" Permission to use, copy, modify, and distribute this software for any
 .\" purpose with or without fee is hereby granted, provided that the above
@@ -45,28 +45,64 @@ SR-IOV virtual function.
 The driver negotiates the number of hardware queues, the receive and
 transmit ring sizes, and any supported checksum offload capabilities
 with the device at attach time.
+It uses one transmit and one receive queue per CPU where the device
+allows, places transmit descriptors in device memory when the device
+offers its low-latency queue (LLQ) mode, and accepts an MTU up to the
+maximum the device reports.
+Software coalescing of received TCP segments can be enabled with the
+.Cm tcplro
+flag of
+.Xr ifconfig 8 .
+Per-queue counters are exported as
+.Xr kstat 1
+.Dq ena-txq
+and
+.Dq ena-rxq .
 .Sh DIAGNOSTICS
 .Bl -diag
 .It "ena%d: keep-alive watchdog timeout, resetting"
 The device stopped sending keep-alive notifications.
 The driver resets the device and rebuilds its administration and I/O queues.
+.It "ena%d: admin queue stopped, resetting"
+An administration command was not answered and the administration queue
+was taken out of use.
+The driver resets the device as above.
 .It "ena%d: TX queue %u stalled for %us, resetting"
 Descriptors were posted to a transmit queue but no completion arrived
 for several seconds.
 The driver resets the device as above.
+.It "ena%d: TX queue %u completion for empty slot %d, resetting"
+.It "ena%d: TX queue %u completion error %d, resetting"
+The device completed a transmit slot that holds no packet, or wrote a
+completion the driver cannot use.
+The driver resets the device as above.
 .It "ena%d: RX queue %u completion for empty slot %u, resetting"
+.It "ena%d: RX queue %u completion error %u, resetting"
+.It "ena%d: RX queue %u completion with bad length %u, resetting"
+.It "ena%d: RX queue %u completion with bad offset %u, resetting"
+.It "ena%d: RX queue %u refill of busy slot %u, resetting"
 The device completed a receive slot the driver had already consumed,
-so the ring's accounting can no longer be trusted.
+or described a received packet in a way that cannot be true, so the
+ring's accounting can no longer be trusted.
 The driver resets the device as above.
 .It "ena%d: device reset complete"
 A reset announced by one of the messages above finished and the
 interface is passing traffic again.
 .It "ena%d: device recovery failed: %d"
 The device could not be reset or its queues could not be restored.
-The interface remains down.
+The interface reports its link as down and the driver tries again by
+itself, at first after a second and then less often, up to once every
+64 seconds, for as long as the interface is marked up.
+The message is printed again only when the error changes.
 Bringing the interface down and up with
 .Xr ifconfig 8
-retries recovery.
+retries at once.
+.It "ena%d: device has left the bus"
+The device no longer answers on the PCI bus, as when the network
+interface is detached from a running instance.
+The interface is taken down as for a failed recovery.
+An interface attached again later arrives unconfigured and is not
+picked up until the system is rebooted.
 .El
 .Sh SEE ALSO
 .Xr arp 4 ,
@@ -76,24 +112,16 @@ retries recovery.
 .Xr pci 4 ,
 .Xr hostname.if 5 ,
 .Xr ifconfig 8
-.Sh HISTORY
-The
-.Nm
-driver first appeared in
-.Ox 7.9 .
 .Sh AUTHORS
 .An -nosplit
 The
 .Nm
-driver was written for
-.Ox
-by
-.An the OpenBSD project
+driver was written by
+.An mmap Aq Mt mmapdreams@users.noreply.github.com
 over the Amazon
 .Sy ena-com
 hardware abstraction layer.
 .Sh CAVEATS
 The
 .Nm
-driver does not yet implement TSO or the device's low-latency queue
-(LLQ) transmit mode.
+driver does not implement TSO.

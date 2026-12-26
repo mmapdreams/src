@@ -335,7 +335,6 @@ ena_reg_read32(struct ena_bus *bus, bus_size_t offset)
 	return v;
 }
 
-/* Copy a TX header into LLQ device memory 64 bits at a time. */
 /*
  * Copy a completed bounce buffer into the LLQ descriptor window.
  *
@@ -439,7 +438,7 @@ ena_reg_read32(struct ena_bus *bus, bus_size_t offset)
  * SQ before ringing its doorbell (ena_com.c).  Every DMA ring is mapped
  * BUS_DMA_COHERENT (ena_dma_alloc()), so no per-access bus_dmamap_sync is
  * needed for coherency: producer/consumer ordering is supplied by the
- * membar_producer() in ENA_REG_WRITE32() and the HAL's wmb()/dma_rmb().  This
+ * membar_sync() in ENA_REG_WRITE32() and the HAL's wmb()/dma_rmb().  This
  * sync is therefore a redundant write-buffer drain, retained only because the
  * HAL references the macro.  The cacheable streaming mbuf maps are the only
  * DMA memory that needs real per-access syncs (if_ena.c RX/TX paths).
