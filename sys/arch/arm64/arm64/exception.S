@@ -112,9 +112,11 @@
 .endm
 
 .macro	do_ast
-	/* Disable interrupts */
 	mrs	x19, daif
+	/* The AST runs with interrupts enabled, after an interrupt too. */
+	bic	x19, x19, #(PSR_I | PSR_F)
 1:
+	/* Disable interrupts */
 	msr	daifset, #3
 
 	/* Check for astpending */
