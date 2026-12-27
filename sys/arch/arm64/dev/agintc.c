@@ -919,7 +919,6 @@ agintc_setipl(int ipl)
 
 	prival = ((0xff - ipl) << sc->sc_pmr_shift) & 0xff;
 	__asm volatile("msr "STR(ICC_PMR)", %x0" : : "r" (prival));
-	__isb();
 
 	intr_restore(psw);
 }
