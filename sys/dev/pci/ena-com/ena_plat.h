@@ -257,7 +257,7 @@ typedef struct ifnet ena_netdev;
 	} while (0)
 
 /*
- * Wait-events: a mutex plus a "done" flag slept on with msleep_nsec().  The
+ * Wait-events: a mutex plus a "done" flag slept on in ena_wait_event().  The
  * admin completion path (ena_com_handle_admin_completion) calls SIGNAL; the
  * command issuer calls WAIT.  When the device runs admin in polling mode
  * (ena_com_set_admin_polling_mode(true)), the HAL polls instead and never
@@ -275,11 +275,8 @@ typedef struct ifnet ena_netdev;
 #define ENA_WAIT_EVENT_WAIT(waitqueue, timeout_us)			\
 	do {								\
 		mtx_enter(&((waitqueue).mtx));				\
-		if (!(waitqueue).done) {				\
-			msleep_nsec(&(waitqueue), &((waitqueue).mtx),	\
-			    PZERO, "enaadm",				\
-			    USEC_TO_NSEC((uint64_t)(timeout_us)));	\
-		}							\
+		ena_wait_event(&(waitqueue), &((waitqueue).mtx),	\
+		    &((waitqueue).done), (timeout_us));			\
 		(waitqueue).done = 0;					\
 		mtx_leave(&((waitqueue).mtx));				\
 	} while (0)
@@ -328,6 +325,8 @@ void	ena_dma_free(void *dmadev, bus_size_t size, ena_mem_handle_t *dma);
 void	ena_rss_key_fill(void *key, size_t size);
 void	ena_sleep_us(unsigned int us);
 uint64_t ena_poll_nsec(void);
+void	ena_wait_event(const volatile void *, struct mutex *, unsigned int *,
+	    unsigned int);
 
 static inline uint32_t
 ena_reg_read32(struct ena_bus *bus, bus_size_t offset)

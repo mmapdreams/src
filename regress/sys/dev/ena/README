@@ -25,8 +25,8 @@ ENA keep-alive watchdog regression
 
 watchdog.sh compiles ena_admin_init(), ena_tick(), the admin interrupt
 and the keep-alive handler from the driver against a model with
-configurable device features, a fake clock, an event queue and one
-completion queue.  It checks keep-alive negotiation, default and
+configurable device features, a fake clock, an event queue, an admin
+queue and one completion queue.  It checks keep-alive negotiation, default and
 device-supplied deadlines, deadline boundaries, disabled keep-alive
 monitoring, and renegotiation after reset.  The TX-progress watchdog
 must still detect stalled queues when keep-alive monitoring is disabled.
@@ -45,17 +45,36 @@ when the tick is late and also right after a late tick.  The tick takes
 no events and reaps nothing while the interrupts keep up, and events are
 only ever taken under the mutex the interrupt and the tick share.
 
+The admin command cases run the HAL's own code for issuing a command,
+waiting for it and taking its completion, from ena_com.c, on a model
+admin queue.  A wait for the admin interrupt that times out with the
+device's completion in the queue was let down by a late kernel: the
+command succeeds, the queue goes on by polling with the admin vector
+left unmasked, and nothing is reset, also when the interrupt arrives
+afterwards, when it gets to a polled command's completion first, and
+after a recovery.  A command the device does not complete fails after
+the same time, waited or polled for, the queue stops and the tick asks
+for the reset.  The completion queue is only ever looked at under the
+queue's lock, by the interrupt as by the waiters.
+
 	sh regress/sys/dev/ena/watchdog.sh sys/dev/pci/if_ena.c
 
 The model tests watchdog policy, not DMA, interrupt delivery or hardware
-reset ordering.
+reset ordering.  Its kernel is late or on time; it runs nothing at the
+same time.
 
 ENA poll deadline regression
 
-poll.sh compiles ena_sleep_us() and the HAL's deadline macros from
-ena_plat.h against a clock that stands still while the kernel is cold, as
-the system clock does during autoconfiguration and after a panic.  A poll
-for something that never happens must still time out there.
+poll.sh compiles ena_sleep_us(), ena_poll_nsec(), ena_wait_event() and
+the HAL's deadline and wait macros from ena_plat.h against a system clock
+that stands still while the kernel is cold, as it does during
+autoconfiguration and after a panic, and while hardclock is held off,
+after which it makes up the time at once.  A poll for something that
+never happens must still time out while cold.  A deadline set while
+hardclock is held off must not have passed when the clock catches up, and
+a wait for the admin interrupt whose sleep the late ticks cut short must
+go on until its time is up or it is signalled.  While cold the wait is
+one attempt.
 
 	sh regress/sys/dev/ena/poll.sh sys/dev/pci/if_ena.c
 
