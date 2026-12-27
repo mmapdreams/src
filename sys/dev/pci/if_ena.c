@@ -133,6 +133,11 @@ ena_dev_name(void *arg)
  * The system clock stands still during autoconfiguration and after a panic,
  * so the time spent in delay() there is counted here: ena_poll_nsec() is the
  * clock the HAL's poll deadlines run on, and without this they never expire.
+ *
+ * Otherwise that clock is the timecounter, not the time hardclock last made
+ * of it.  That time is behind by as long as hardclock has been held off and
+ * makes it all up at once: a deadline set meanwhile would have passed at
+ * that moment, seconds early.  The timecounter cannot run ahead.
  */
 uint64_t ena_delayed_nsec;
 
@@ -151,7 +156,33 @@ ena_sleep_us(unsigned int us)
 uint64_t
 ena_poll_nsec(void)
 {
-	return (getnsecuptime() + ena_delayed_nsec);
+	if (cold || panicstr)
+		return (getnsecuptime() + ena_delayed_nsec);
+
+	return (nsecuptime() + ena_delayed_nsec);
+}
+
+/*
+ * ENA_WAIT_EVENT_WAIT(): sleep until an admin command's completion is
+ * signalled, for as long as the command may take.  The timeout of a sleep
+ * counts ticks, and the ticks hardclock was kept from all come at once, so
+ * that a sleep begun meanwhile ends when they do, however long it was to
+ * last.  The time is therefore taken from the timecounter and the sleep is
+ * gone back to until it is up.  During autoconfiguration and after a panic
+ * nothing sleeps, and one attempt is all there is.
+ */
+void
+ena_wait_event(const volatile void *ident, struct mutex *mtx,
+    unsigned int *done, unsigned int us)
+{
+	uint64_t now = nsecuptime(), end = now + USEC_TO_NSEC(us);
+
+	while (!*done && now < end) {
+		msleep_nsec(ident, mtx, PZERO, "enaadm", end - now);
+		if (cold || panicstr)
+			break;
+		now = nsecuptime();
+	}
 }
 
 /* autoconf */
@@ -800,6 +831,15 @@ ena_admin_init(struct ena_softc *sc, struct ena_com_dev_get_features_ctx *feat)
 
 	/* Polled admin keeps the bring-up path free of wait-events. */
 	ena_com_set_admin_polling_mode(ena_dev, true);
+
+	/*
+	 * Later, commands wait for the admin interrupt.  A wait that times
+	 * out with the completion in the queue was let down by the kernel,
+	 * whose interrupt is late or lost, not by the device: the HAL then
+	 * takes the completion and polls from there on, instead of leaving
+	 * the queue stopped for ena_tick() to reset a working device.
+	 */
+	ena_com_set_admin_auto_polling_mode(ena_dev, true);
 
 	ena_config_host_info(sc);
 
@@ -2525,7 +2565,13 @@ ena_intr_admin(void *arg)
 		return (0);
 	membar_consumer();
 
+	/*
+	 * Under the queue's lock: a command whose wait for this interrupt
+	 * timed out, or that is polled for, takes its completion itself.
+	 */
+	mtx_enter(&ena_dev->admin_queue.q_lock);
 	ena_com_admin_q_comp_intr_handler(ena_dev);
+	mtx_leave(&ena_dev->admin_queue.q_lock);
 	ena_aenq_poll(sc);
 
 	return (1);
@@ -2585,9 +2631,9 @@ ena_tick(void *arg)
 	}
 
 	/*
-	 * An admin command that timed out leaves the admin queue marked dead
-	 * while the datapath runs on; nothing can be configured or torn down
-	 * through it until the device is reset.
+	 * An admin command the device did not complete in time leaves the
+	 * admin queue marked dead while the datapath runs on; nothing can be
+	 * configured or torn down through it until the device is reset.
 	 */
 	if (!ena_com_get_admin_running_state(sc->sc_ena_dev)) {
 		printf("%s: admin queue stopped, resetting\n",

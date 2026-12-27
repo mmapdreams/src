@@ -66,15 +66,16 @@ enum ena_regs_reset_reason_types {
 /* One direction of a queue as the HAL holds it. */
 struct ena_com_io_sq { int rings, dev_live; };
 struct ena_com_io_cq { int rings, dev_live; };
+struct mutex { int unused; };
 struct ena_com_dev {
 	bool running, polling;
+	struct { struct mutex q_lock; } admin_queue;
 	struct ena_com_io_sq io_sq_queues[ENA_TOTAL_NUM_QUEUES];
 	struct ena_com_io_cq io_cq_queues[ENA_TOTAL_NUM_QUEUES];
 };
 struct ena_eth_io_intr_reg { int unused; };
 struct ifqueue { int unused; };
 struct if_rxring { int lwm, hwm; };
-struct mutex { int unused; };
 struct timeout { int armed, delay; };
 struct device { int unused; };
 struct ifnet {

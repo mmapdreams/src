@@ -1,10 +1,15 @@
 /* Watchdog regression: execute ENA negotiation and tick with fake time. */
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
 #define BIT(n) (1U << (n))
+#define GENMASK(h, l) (((~0U) - (1U << (l)) + 1) & (~0U >> (32 - 1 - (h))))
+#include "ena_common_defs.h"
+#include "ena_admin_defs.h"
+#include "ena_regs_defs.h"
 #define SEC_TO_NSEC(n) ((uint64_t)(n) * 1000000000ULL)
 #define ENA_DEVNAME(sc) "ena-test"
 #define ENA_TX_STALL_TICKS 6
@@ -12,18 +17,75 @@
 #define ENA_TX_INTR_USECS 64
 #define MSEC_TO_NSEC(n) ((uint64_t)(n) * 1000000ULL)
 #define ENA_HW_HINTS_NO_TIMEOUT 0xFFFF
-enum {
-	ENA_ADMIN_LINK_CHANGE = 0,
-	ENA_ADMIN_FATAL_ERROR = 1,
-	ENA_ADMIN_WARNING = 2,
-	ENA_ADMIN_KEEP_ALIVE = 4
-};
+
+/*
+ * What the HAL's admin command code needs from the platform.  The queue
+ * lock and the wait for the admin interrupt are the model's.
+ */
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef uint64_t dma_addr_t;
+typedef uint64_t ena_time_t;
+typedef uint32_t ena_atomic32_t;
+typedef int ena_spinlock_t;
+typedef int ena_mem_handle_t;
+typedef struct {
+	unsigned int done;
+} ena_wait_event_t;
+#define __iomem
+#define unlikely(x) (x)
+#define ENA_COM_OK 0
+#define ENA_COM_INVAL EINVAL
+#define ENA_COM_NO_MEM ENOMEM
+#define ENA_COM_NO_SPACE ENOSPC
+#define ENA_COM_TRY_AGAIN (-1)
+#define ENA_COM_UNSUPPORTED EOPNOTSUPP
+#define ENA_COM_NO_DEVICE ENODEV
+#define ENA_COM_TIMER_EXPIRED ETIMEDOUT
+#define ERR_PTR(e) ((void *)(long)(e))
+#define PTR_ERR(p) ((long)(p))
+#define IS_ERR(p) ((unsigned long)(p) <= 4095)
+#define ENA_MIN32(a, b) ((a) < (b) ? (a) : (b))
+#define ENA_MAX32(a, b) ((a) > (b) ? (a) : (b))
+#define ATOMIC32_INC(p) ((*(p))++)
+#define ATOMIC32_DEC(p) ((*(p))--)
+#define ATOMIC32_READ(p) (*(p))
+#define dma_rmb() ((void)0)
+#define ena_trc_err(dev, ...) ((void)(dev))
+#define ena_trc_dbg(dev, ...) ((void)(dev))
+#define ENA_WARN(cond, dev, ...) ((void)(cond), (void)(dev))
+#define ENA_SPINLOCK_LOCK(lock, flags)					\
+	do {								\
+		(void)(flags);						\
+		mtx_enter(&(lock));					\
+	} while (0)
+#define ENA_SPINLOCK_UNLOCK(lock, flags)				\
+	do {								\
+		(void)(flags);						\
+		mtx_leave(&(lock));					\
+	} while (0)
+#define ENA_WAIT_EVENT_CLEAR(wq) ((wq).done = 0)
+#define ENA_WAIT_EVENT_SIGNAL(wq) ((wq).done = 1)
+#define ENA_WAIT_EVENT_WAIT(wq, us) model_wait(&(wq), (us))
+#define ENA_USLEEP(us) model_usleep(us)
+#define ENA_GET_SYSTEM_TIMEOUT(us) (fake_time + (uint64_t)(us) * 1000)
+#define ENA_TIME_EXPIRE(t) ((int64_t)((t) - fake_time) < 0)
+#define ENA_DB_SYNC(handle) ((void)(handle))
+#define ENA_REG_WRITE32(bus, value, offset)				\
+	model_reg_write((value), (uintptr_t)(offset))
+#define READ_ONCE8(x) (model_acq_look(), (x))
+
+struct ena_com_dev;
+#include "hal.h"
+
 struct ena_com_dev {
-	bool admin_dead;
+	struct ena_com_admin_queue admin_queue;
+	void *bus;
+	u8 *reg_bar;
+	u32 ena_min_poll_delay_us;
 	uint16_t intr_delay_resolution;
-};
-struct ena_admin_aenq_entry {
-	int unused;
 };
 struct ena_eth_io_intr_reg {
 	unsigned int rx_delay, tx_delay;
@@ -53,6 +115,8 @@ struct ena_com_dev_get_features_ctx {
 		uint16_t driver_watchdog_timeout;
 	} hw_hints;
 };
+static struct ena_softc sc;
+static struct ena_com_dev dev;
 static struct ena_com_dev_get_features_ctx offered;
 static uint32_t enabled_groups;
 static uint64_t fake_time;
@@ -78,31 +142,10 @@ ena_com_get_dma_width(struct ena_com_dev *d)
 }
 
 static int
-ena_com_admin_init(struct ena_com_dev *d, int *h)
-{
-	(void)d;
-	(void)h;
-	return 0;
-}
-
-static int
 ena_dev_present(struct ena_softc *sc)
 {
 	(void)sc;
 	return 1;
-}
-
-static bool
-ena_com_get_admin_running_state(struct ena_com_dev *d)
-{
-	return !d->admin_dead;
-}
-
-static void
-ena_com_set_admin_polling_mode(struct ena_com_dev *d, bool on)
-{
-	(void)d;
-	(void)on;
 }
 
 static void
@@ -180,13 +223,14 @@ timeout_add_sec(int *t, int sec)
  * taken.  Taking them hands each to the driver's handler, as the HAL
  * does, and must happen under the driver's mutex whoever does it.
  */
-static unsigned int aenq_keep_alives, aenq_calls, aenq_unlocked, aenq_held;
+static unsigned int aenq_keep_alives, aenq_calls, aenq_unlocked;
+#define aenq_held sc.sc_aenq_mtx
 
 void ena_aenq_keep_alive(void *, struct ena_admin_aenq_entry *);
+int ena_intr_admin(void *);
 void mtx_enter(int *);
 void mtx_leave(int *);
 void ena_com_aenq_intr_handler(struct ena_com_dev *, void *);
-void ena_com_admin_q_comp_intr_handler(struct ena_com_dev *);
 unsigned int atomic_load_int(unsigned int *);
 void membar_consumer(void);
 void membar_sync(void);
@@ -197,18 +241,151 @@ void ena_com_update_intr_reg(struct ena_eth_io_intr_reg *, unsigned int,
     unsigned int, bool, bool);
 void ena_com_unmask_intr(struct ena_queue *, struct ena_eth_io_intr_reg *);
 
+/* A mutex is the number of times it is held; twice is a deadlock. */
+static unsigned int lock_errors;
+
 void
 mtx_enter(int *mtx)
 {
-	(void)mtx;
-	aenq_held++;
+	if (*mtx != 0)
+		lock_errors++;
+	(*mtx)++;
 }
 
 void
 mtx_leave(int *mtx)
 {
-	(void)mtx;
-	aenq_held--;
+	(*mtx)--;
+}
+
+/*
+ * The admin queue.  The device takes a command when the doorbell is
+ * written and, unless it is deaf, completes it and raises the admin
+ * interrupt: at once, or if it is slow when the command is first waited
+ * for.  The kernel delivers that interrupt while the command is waited
+ * for, or is late: a wait for the interrupt then times out first, and the
+ * interrupt comes when the case lets it.  The completion queue may only
+ * be looked at under the queue's lock.
+ */
+#define ADMIN_DEPTH 32
+static struct ena_admin_aq_entry admin_sq[ADMIN_DEPTH];
+static struct ena_admin_acq_entry admin_cq[ADMIN_DEPTH];
+static struct {
+	uint16_t sq_head, sq_tail, cq_tail;
+	uint8_t phase;
+	bool deaf, slow, intr_pending;
+	uint32_t intr_mask;
+} hw;
+static bool intr_late;
+static unsigned int waits, wait_timeouts, polls, acq_unlocked;
+
+static void
+device_run(void)
+{
+	struct ena_admin_acq_entry *cqe;
+	struct ena_admin_aq_entry *aqe;
+
+	while (hw.sq_head != hw.sq_tail) {
+		aqe = &admin_sq[hw.sq_head++ % ADMIN_DEPTH];
+		if (hw.deaf)
+			continue;
+		cqe = &admin_cq[hw.cq_tail++ % ADMIN_DEPTH];
+		memset(cqe, 0, sizeof(*cqe));
+		cqe->acq_common_descriptor.command =
+		    aqe->aq_common_descriptor.command_id;
+		cqe->acq_common_descriptor.flags = hw.phase;
+		if (hw.cq_tail % ADMIN_DEPTH == 0)
+			hw.phase = !hw.phase;
+		hw.intr_pending = true;
+	}
+}
+
+static void
+model_reg_write(uint32_t value, uintptr_t offset)
+{
+	if (offset == ENA_REGS_INTR_MASK_OFF) {
+		hw.intr_mask = value;
+		return;
+	}
+	hw.sq_tail = value;
+	if (!hw.slow)
+		device_run();
+}
+
+static void
+model_acq_look(void)
+{
+	if (dev.admin_queue.q_lock != 1)
+		acq_unlocked++;
+}
+
+/* The admin interrupt, if the device has raised it. */
+static void
+deliver(void)
+{
+	if (hw.intr_pending) {
+		hw.intr_pending = false;
+		ena_intr_admin(&sc);
+	}
+}
+
+static void
+model_wait(ena_wait_event_t *wq, uint32_t us)
+{
+	waits++;
+	device_run();
+	if (!intr_late)
+		deliver();
+	if (!wq->done) {
+		fake_time += (uint64_t)us * 1000;
+		wait_timeouts++;
+	}
+	wq->done = 0;
+}
+
+static void
+model_usleep(uint32_t us)
+{
+	polls++;
+	fake_time += (uint64_t)us * 1000;
+	device_run();
+	if (!intr_late)
+		deliver();
+}
+
+#include "hal.c"
+
+static struct ena_comp_ctx admin_ctx[ADMIN_DEPTH];
+
+/* As the HAL: new rings, the queue running, auto-polling left as it is. */
+static int
+ena_com_admin_init(struct ena_com_dev *d, int *h)
+{
+	struct ena_com_admin_queue *aq = &d->admin_queue;
+
+	(void)h;
+	memset(admin_sq, 0, sizeof(admin_sq));
+	memset(admin_cq, 0, sizeof(admin_cq));
+	memset(admin_ctx, 0, sizeof(admin_ctx));
+	memset(&hw, 0, sizeof(hw));
+	hw.phase = 1;
+	aq->ena_dev = d;
+	aq->q_depth = ADMIN_DEPTH;
+	aq->completion_timeout = 3000000;
+	aq->comp_ctx = admin_ctx;
+	aq->sq.entries = admin_sq;
+	aq->sq.db_addr = (u32 *)(uintptr_t)ENA_REGS_AQ_DB_OFF;
+	aq->sq.head = aq->sq.tail = 0;
+	aq->sq.phase = 1;
+	aq->cq.entries = admin_cq;
+	aq->cq.head = 0;
+	aq->cq.phase = 1;
+	aq->curr_cmd_id = 0;
+	aq->outstanding_cmds = 0;
+	aq->polling = false;
+	aq->running_state = true;
+	aq->is_missing_admin_interrupt = false;
+	return 0;
 }
 
 void
@@ -224,12 +401,6 @@ ena_com_aenq_intr_handler(struct ena_com_dev *d, void *data)
 		aenq_keep_alives--;
 		ena_aenq_keep_alive(data, &e);
 	}
-}
-
-void
-ena_com_admin_q_comp_intr_handler(struct ena_com_dev *d)
-{
-	(void)d;
 }
 
 unsigned int
@@ -297,9 +468,7 @@ ena_com_unmask_intr(struct ena_queue *cq, struct ena_eth_io_intr_reg *reg)
 #include "driver.c"
 #pragma GCC diagnostic pop
 
-static struct ena_com_dev dev;
 static struct ena_queue queue;
-static struct ena_softc sc;
 
 static void
 offer(bool keep_alive, uint16_t hint)
@@ -437,7 +606,7 @@ run_admin_dead(void)
 	int bad;
 
 	bad = run_case("admin queue running", false, 0, 1000, false, 0);
-	dev.admin_dead = true;
+	ena_com_set_admin_running_state(&dev, false);
 	resets = timer_arms = 0;
 	ena_tick(&sc);
 	bad |= resets != 1;
@@ -639,6 +808,222 @@ run_tx_in_time(void)
 	return !ok;
 }
 
+/*
+ * A running interface whose admin commands wait for the admin interrupt,
+ * as after attach and after a recovery.  Keep-alives are not negotiated.
+ */
+static void
+start_admin(void)
+{
+	start(0xffff);
+	intr_late = false;
+	waits = wait_timeouts = polls = acq_unlocked = lock_errors = 0;
+	ena_com_set_admin_polling_mode(&dev, false);
+}
+
+static int
+admin_cmd(void)
+{
+	struct ena_admin_aq_entry cmd;
+	struct ena_admin_acq_entry resp;
+
+	memset(&cmd, 0, sizeof(cmd));
+	cmd.aq_common_descriptor.opcode = ENA_ADMIN_SET_FEATURE;
+	return ena_com_execute_admin_command(&dev.admin_queue, &cmd,
+	    sizeof(cmd), &resp, sizeof(resp));
+}
+
+static int
+admin_verdict(const char *name, int ok, int rc)
+{
+	struct ena_com_admin_queue *aq = &dev.admin_queue;
+
+	printf("%s: %s rc=%d resets=%u arms=%u %s %s completed=%llu "
+	    "waits timed out=%u polls=%u unlocked looks=%u now=%llu\n", name,
+	    ok ? "PASS" : "FAIL", rc, resets, timer_arms,
+	    aq->running_state ? "running" : "stopped",
+	    aq->polling ? "polling" : "interrupts",
+	    (unsigned long long)aq->stats.completed_cmd, wait_timeouts,
+	    polls, acq_unlocked, (unsigned long long)fake_time);
+	return !ok;
+}
+
+/* All the device completed was taken, once, and under the lock. */
+static int
+admin_consistent(unsigned int completed)
+{
+	struct ena_com_admin_queue *aq = &dev.admin_queue;
+
+	return aq->stats.completed_cmd == completed &&
+	    aq->cq.head == hw.cq_tail && aq->outstanding_cmds == 0 &&
+	    acq_unlocked == 0 && lock_errors == 0 && aq->q_lock == 0;
+}
+
+/*
+ * The kernel was late: the wait for the admin interrupt times out with
+ * the device's completion in the queue.  The command has succeeded, the
+ * queue goes on, the admin vector stays unmasked for the events it also
+ * carries, and the tick has nothing to reset.
+ */
+static int
+run_admin_late(void)
+{
+	int ok, rc;
+
+	start_admin();
+	intr_late = true;
+	rc = admin_cmd();
+	ok = rc == 0 && wait_timeouts == 1 && fake_time == SEC_TO_NSEC(3) &&
+	    ena_com_get_admin_running_state(&dev) && hw.intr_mask == 0;
+	deliver();
+	ena_tick(&sc);
+	ok = ok && resets == 0 && timer_arms == 1 && admin_consistent(1);
+	return admin_verdict("late admin interrupt, completion waiting", ok,
+	    rc);
+}
+
+/* From then on commands are polled for, and still complete. */
+static int
+run_admin_late_next(void)
+{
+	unsigned int i;
+	int ok, rc;
+
+	start_admin();
+	intr_late = true;
+	rc = admin_cmd();
+	ok = rc == 0;
+	deliver();
+	for (i = 0; i < 40 && rc == 0; i++) {
+		intr_late = (i & 1);
+		rc = admin_cmd();
+		deliver();
+	}
+	ena_tick(&sc);
+	ok = ok && rc == 0 && wait_timeouts == 1 && waits == 1 &&
+	    resets == 0 && ena_com_get_admin_running_state(&dev) &&
+	    hw.intr_mask == 0 && admin_consistent(41);
+	return admin_verdict("commands after a late admin interrupt", ok, rc);
+}
+
+/*
+ * While commands are polled for, the admin interrupt still comes.  When it
+ * gets to a completion first, the command is completed once all the same.
+ */
+static int
+run_admin_polled_intr(void)
+{
+	unsigned int i;
+	int ok, rc;
+
+	start_admin();
+	intr_late = true;
+	rc = admin_cmd();
+	ok = rc == 0;
+	deliver();
+	hw.slow = true;
+	intr_late = false;
+	for (i = 0; i < 40 && rc == 0; i++)
+		rc = admin_cmd();
+	ena_tick(&sc);
+	ok = ok && rc == 0 && wait_timeouts == 1 && polls == 40 &&
+	    resets == 0 && ena_com_get_admin_running_state(&dev) &&
+	    admin_consistent(41);
+	return admin_verdict("polled commands, the interrupt takes them", ok,
+	    rc);
+}
+
+/* A device that completes nothing: the command fails, the tick resets. */
+static int
+run_admin_silent(void)
+{
+	int ok, rc;
+
+	start_admin();
+	hw.deaf = true;
+	rc = admin_cmd();
+	ok = rc == ETIMEDOUT && wait_timeouts == 1 &&
+	    fake_time == SEC_TO_NSEC(3) &&
+	    !ena_com_get_admin_running_state(&dev);
+	ena_tick(&sc);
+	ok = ok && resets == 1 && timer_arms == 0;
+	rc = admin_cmd();
+	ok = ok && rc == ENODEV;
+	return admin_verdict("admin command never completed", ok, rc);
+}
+
+/* The same once commands are polled for, after the same time. */
+static int
+run_admin_silent_polled(void)
+{
+	uint64_t t0;
+	int ok, rc;
+
+	start_admin();
+	intr_late = true;
+	rc = admin_cmd();
+	ok = rc == 0;
+	deliver();
+	hw.deaf = true;
+	t0 = fake_time;
+	rc = admin_cmd();
+	ok = ok && rc == ETIMEDOUT && wait_timeouts == 1 && polls > 0 &&
+	    fake_time - t0 > SEC_TO_NSEC(3) &&
+	    fake_time - t0 < SEC_TO_NSEC(3) + MSEC_TO_NSEC(10) &&
+	    !ena_com_get_admin_running_state(&dev);
+	ena_tick(&sc);
+	ok = ok && resets == 1 && timer_arms == 0 && acq_unlocked == 0 &&
+	    lock_errors == 0;
+	return admin_verdict("polled admin command never completed", ok, rc);
+}
+
+/*
+ * An interrupt on time completes the command from the handler, which
+ * looks at the queue under the lock the waiters use.
+ */
+static int
+run_admin_in_time(void)
+{
+	unsigned int i;
+	int ok, rc = 0;
+
+	start_admin();
+	for (i = 0; i < 40 && rc == 0; i++)
+		rc = admin_cmd();
+	ena_tick(&sc);
+	ok = rc == 0 && waits == 40 && wait_timeouts == 0 && polls == 0 &&
+	    fake_time == 0 && !dev.admin_queue.polling && resets == 0 &&
+	    admin_consistent(40);
+	return admin_verdict("admin interrupt on time, queue lock held", ok,
+	    rc);
+}
+
+/* A recovery starts over: the interrupt again, late ones still forgiven. */
+static int
+run_admin_late_reinit(void)
+{
+	struct ena_com_dev_get_features_ctx feat;
+	int ok, rc;
+
+	start_admin();
+	intr_late = true;
+	rc = admin_cmd();
+	ok = rc == 0 && dev.admin_queue.polling;
+	deliver();
+	ok = ok && ena_admin_init(&sc, &feat) == 0;
+	ena_com_set_admin_polling_mode(&dev, false);
+	intr_late = false;
+	rc = admin_cmd();
+	ok = ok && rc == 0 && wait_timeouts == 1 && !dev.admin_queue.polling;
+	intr_late = true;
+	rc = admin_cmd();
+	ok = ok && rc == 0 && wait_timeouts == 2 && dev.admin_queue.polling;
+	deliver();
+	ena_tick(&sc);
+	ok = ok && resets == 0 && acq_unlocked == 0 && lock_errors == 0;
+	return admin_verdict("late admin interrupt after a recovery", ok, rc);
+}
+
 int
 main(void)
 {
@@ -674,7 +1059,7 @@ main(void)
 	failed += run_case(
 	    "TX watchdog with keep-alive group absent", false, 0, 100, true, 1);
 	failed += run_admin_dead();
-	dev.admin_dead = false;
+	ena_com_set_admin_running_state(&dev, true);
 	failed += run_moder("interrupt intervals, 1us units", true, 1, 0, 20,
 	    64);
 	failed += run_moder("interrupt intervals, 4us units", true, 4, 0, 5,
@@ -698,6 +1083,13 @@ main(void)
 	failed += run_tx_late();
 	failed += run_tx_late_then_silent();
 	failed += run_tx_in_time();
-	printf("failed=%d cases=33\n", failed);
+	failed += run_admin_late();
+	failed += run_admin_late_next();
+	failed += run_admin_polled_intr();
+	failed += run_admin_silent();
+	failed += run_admin_silent_polled();
+	failed += run_admin_in_time();
+	failed += run_admin_late_reinit();
+	printf("failed=%d cases=40\n", failed);
 	return failed != 0;
 }
