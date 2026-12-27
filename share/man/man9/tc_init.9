@@ -72,6 +72,7 @@ struct timecounter {
 	int tc_quality;
 	void *tc_priv;
 	u_int tc_user;
+	u_int64_t (*tc_get_timecount64)(struct timecounter *);
 };
 .Ed
 .Bl -tag -width indent
@@ -105,6 +106,15 @@ May point to anything the driver needs during
 If non-zero,
 a unique value identifying the userspace implementation of
 .Fn tc_get_timecount .
+.It Ft u_int64_t Fn (*tc_get_timecount64) "struct timecounter *"
+Optional.
+Reads a hardware clock that is larger than 32 bits and returns its
+full count,
+of which
+.Fn tc_get_timecount
+returns the low bits.
+The subsystem then does not lose time when it is not run for longer than
+the 32-bit subset takes to roll over.
 .El
 .Pp
 To register a timecounter,
