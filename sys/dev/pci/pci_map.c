@@ -307,15 +307,34 @@ pci_mapreg_assign(struct pci_attach_args *pa, int reg, pcireg_t type,
 	bus_addr_t base;
 	bus_size_t size;
 	pcireg_t csr;
-	int rv;
+	int rv, flags;
 
 	if ((rv = pci_mapreg_info(pa->pa_pc, pa->pa_tag, reg, type,
-	    &base, &size, NULL)) != 0)
+	    &base, &size, &flags)) != 0)
 		return (rv);
 #if !defined(__sparc64__)
 	if (base == 0) {
 		struct extent *ex;
 		bus_addr_t start, end;
+
+		/*
+		 * A prefetchable BAR goes into the prefetchable window
+		 * of the bridge if there is one; a 64-bit BAR can use
+		 * all of it.
+		 */
+		if (PCI_MAPREG_TYPE(type) == PCI_MAPREG_TYPE_MEM &&
+		    ISSET(flags, BUS_SPACE_MAP_PREFETCHABLE) &&
+		    pa->pa_pmemex != NULL && pa->pa_pmemex != pa->pa_memex) {
+			ex = pa->pa_pmemex;
+			start = max(PCI_MEM_START, ex->ex_start);
+			end = ex->ex_end;
+			if (PCI_MAPREG_MEM_TYPE(type) !=
+			    PCI_MAPREG_MEM_TYPE_64BIT)
+				end = min(PCI_MEM_END, end);
+			if (start > end || extent_alloc_subregion(ex, start,
+			    end, size, size, 0, 0, 0, &base))
+				base = 0;
+		}
 
 		if (PCI_MAPREG_TYPE(type) == PCI_MAPREG_TYPE_IO) {
 			ex = pa->pa_ioex;
@@ -331,8 +350,8 @@ pci_mapreg_assign(struct pci_attach_args *pa, int reg, pcireg_t type,
 			}
 		}
 
-		if (ex == NULL || extent_alloc_subregion(ex, start, end,
-		    size, size, 0, 0, 0, &base))
+		if (base == 0 && (ex == NULL || extent_alloc_subregion(ex,
+		    start, end, size, size, 0, 0, 0, &base)))
 			return (EINVAL); /* disabled because of invalid BAR */
 
 		pci_conf_write(pa->pa_pc, pa->pa_tag, reg, base);
