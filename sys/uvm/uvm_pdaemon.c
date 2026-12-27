@@ -97,6 +97,15 @@ extern unsigned long drmbackoff(long);
 
 #define UVMPD_NUMDIRTYREACTS 16
 
+/*
+ * UVMPD_NUMPAUSE is how many pages a scan of a page queue visits before
+ * it lets go of the kernel lock.  a scan can visit every page of the
+ * machine without sleeping once, and without this everything that needs
+ * the kernel lock waits for the whole scan.
+ */
+
+#define UVMPD_NUMPAUSE 1024
+
 
 /*
  * local prototypes
@@ -495,12 +504,26 @@ struct vm_page *
 uvmpd_iterator(struct pglist *pglst, struct vm_page *p, struct vm_page *iter)
 {
 	struct vm_page *nextpg = NULL;
+	static unsigned int visited;
 
 	MUTEX_ASSERT_LOCKED(&uvm.pageqlock);
 
 	/* p is null to signal final swap i/o. */
 	if (p == NULL)
 		return NULL;
+
+	/*
+	 * give the kernel lock to those waiting for it, and the CPU if
+	 * we have had it for too long.  the iterator keeps our place
+	 * while the page queues are unlocked.
+	 */
+	if (++visited % UVMPD_NUMPAUSE == 0) {
+		uvm_unlock_pageq();
+		KERNEL_UNLOCK();
+		sched_pause(yield);
+		KERNEL_LOCK();
+		uvm_lock_pageq();
+	}
 
 	do {
 		nextpg = TAILQ_NEXT(iter, pageq);
