@@ -405,6 +405,11 @@ arpresolve(struct ifnet *ifp, struct rtentry *rt0, struct mbuf *m,
 	}
 
 	if (!ISSET(rt->rt_flags, RTF_LLINFO)) {
+		/* rt_clone() may still be setting this route up: wait for it */
+		KERNEL_LOCK();
+		KERNEL_UNLOCK();
+	}
+	if (!ISSET(rt->rt_flags, RTF_LLINFO)) {
 		log(LOG_DEBUG, "%s: %s: route contains no arp information\n",
 		    __func__, inet_ntop(AF_INET, &satosin(rt_key(rt))->sin_addr,
 		    addr, sizeof(addr)));

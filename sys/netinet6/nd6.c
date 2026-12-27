@@ -1259,6 +1259,11 @@ nd6_resolve(struct ifnet *ifp, struct rtentry *rt0, struct mbuf *m,
 	 * or an anycast address(i.e. not a multicast).
 	 */
 	if (!ISSET(rt->rt_flags, RTF_LLINFO)) {
+		/* rt_clone() may still be setting this route up: wait for it */
+		KERNEL_LOCK();
+		KERNEL_UNLOCK();
+	}
+	if (!ISSET(rt->rt_flags, RTF_LLINFO)) {
 		char addr[INET6_ADDRSTRLEN];
 		log(LOG_DEBUG, "%s: %s: route contains no ND information\n",
 		    __func__, inet_ntop(AF_INET6,
