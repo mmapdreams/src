@@ -431,6 +431,17 @@ uvmfault_anonget(struct uvm_faultinfo *ufi, struct vm_amap *amap,
 }
 
 /*
+ * A failed pool or pmap allocation means out of memory only when swap
+ * is full and nothing is free outside the kernel's reserve.
+ */
+static inline int
+uvmfault_nomem(void)
+{
+	return uvm_swapisfull() &&
+	    atomic_load_sint(&uvmexp.free) <= uvmexp.reserve_kernel;
+}
+
+/*
  * uvmfault_promote: promote data to a new anon.  used for 1B and 2B.
  *
  *	1. allocate an anon and a page.
@@ -468,23 +479,24 @@ uvmfault_promote(struct uvm_faultinfo *ufi,
 	/* check for out of RAM */
 	if (anon == NULL || pg == NULL) {
 		uvmfault_unlockall(ufi, amap, uobj);
-		if (anon == NULL)
+		if (anon == NULL) {
 			counters_inc(uvmexp_counters, flt_noanon);
-		else {
-			anon->an_lock = NULL;
-			anon->an_ref--;
-			uvm_anfree(anon);
-			counters_inc(uvmexp_counters, flt_noram);
+			if (uvmfault_nomem())
+				return ENOMEM;
+			uvm_anwait();
+			return ERESTART;
 		}
+
+		anon->an_lock = NULL;
+		anon->an_ref--;
+		uvm_anfree(anon);
+		counters_inc(uvmexp_counters, flt_noram);
 
 		if (uvm_swapisfull())
 			return ENOMEM;
 
 		/* out of RAM, wait for more */
-		if (anon == NULL)
-			uvm_anwait();
-		else
-			uvm_wait("flt_noram3");
+		uvm_wait("flt_noram3");
 		return ERESTART;
 	}
 
@@ -1139,7 +1151,7 @@ retry:
 		 * as the map may change while we're asleep.
 		 */
 		uvmfault_unlockall(ufi, amap, NULL);
-		if (uvm_swapisfull()) {
+		if (uvmfault_nomem()) {
 			/* XXX instrumentation */
 			return ENOMEM;
 		}
@@ -1477,7 +1489,7 @@ uvm_fault_lower(struct uvm_faultinfo *ufi, struct uvm_faultctx *flt,
 			uvm_anfree(anon);
 			counters_inc(uvmexp_counters, flt_noamap);
 
-			if (uvm_swapisfull())
+			if (uvmfault_nomem())
 				return (ENOMEM);
 
 			amap_populate(&ufi->entry->aref,
@@ -1517,7 +1529,7 @@ uvm_fault_lower(struct uvm_faultinfo *ufi, struct uvm_faultctx *flt,
 		atomic_clearbits_int(&pg->pg_flags, PG_BUSY|PG_FAKE|PG_WANTED);
 		UVM_PAGE_OWN(pg, NULL);
 		uvmfault_unlockall(ufi, amap, uobj);
-		if (uvm_swapisfull()) {
+		if (uvmfault_nomem()) {
 			/* XXX instrumentation */
 			return (ENOMEM);
 		}
