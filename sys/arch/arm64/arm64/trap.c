@@ -141,6 +141,9 @@ udata_abort(struct trapframe *frame, uint64_t esr, uint64_t far, int exe)
 	}
 
 	if (error == ENOMEM) {
+		printf("UVM: pid %d (%s), uid %d killed: out of swap\n",
+		    p->p_p->ps_pid, p->p_p->ps_comm,
+		    p->p_ucred ? (int)p->p_ucred->cr_uid : -1);
 		sig = SIGKILL;
 		code = 0;
 	} else if (error == EIO) {
