@@ -917,7 +917,7 @@ pool_prime(struct pool *pp, int n)
 struct pool_page_header *
 pool_p_alloc(struct pool *pp, int flags, int *slowdown)
 {
-	struct pool_page_header *ph;
+	struct pool_page_header *ph = NULL;
 	struct pool_item *pi;
 	caddr_t addr;
 	unsigned int order;
@@ -927,19 +927,25 @@ pool_p_alloc(struct pool *pp, int flags, int *slowdown)
 	pl_assert_unlocked(pp, &pp->pr_lock);
 	KASSERT(pp->pr_size >= sizeof(*pi));
 
+	/*
+	 * Get the header before the page: giving a page back can sleep,
+	 * which a caller that passed PR_NOWAIT must not.
+	 */
+	if (!POOL_INPGHDR(pp)) {
+		ph = pool_get(&phpool, flags);
+		if (ph == NULL)
+			return (NULL);
+	}
+
 	addr = pool_allocator_alloc(pp, flags, slowdown);
-	if (addr == NULL)
+	if (addr == NULL) {
+		if (ph != NULL)
+			pool_put(&phpool, ph);
 		return (NULL);
+	}
 
 	if (POOL_INPGHDR(pp))
 		ph = (struct pool_page_header *)(addr + pp->pr_phoffset);
-	else {
-		ph = pool_get(&phpool, flags);
-		if (ph == NULL) {
-			pool_allocator_free(pp, addr);
-			return (NULL);
-		}
-	}
 
 	XSIMPLEQ_INIT(&ph->ph_items);
 	ph->ph_page = addr;
