@@ -1621,6 +1621,10 @@ smmu_v3_attach(struct smmu_softc *sc)
 		sc->sc_has_s1 = 1;
 	if (reg & SMMU_V3_IDR0_S2P)
 		sc->sc_has_s2 = 1;
+	if (!sc->sc_has_s1) {
+		printf(": no stage 1 translation\n");
+		return ENXIO;
+	}
 	if (reg & SMMU_V3_IDR0_ASID16)
 		sc->v3.sc_has_asid16s = 1;
 	if (reg & SMMU_V3_IDR0_PRI)
