@@ -44,6 +44,7 @@
 
 struct timecounter;
 typedef u_int timecounter_get_t(struct timecounter *);
+typedef u_int64_t timecounter_get64_t(struct timecounter *);
 
 /*
  * Locks used to protect struct members in this file:
@@ -81,6 +82,11 @@ struct timecounter {
 		/* Current frequency adjustment. */
 	u_int64_t		tc_precision;		/* [I] */
 		/* Precision of the counter.  Computed in tc_init(). */
+	timecounter_get64_t	*tc_get_timecount64;	/* [I] */
+		/*
+		 * Optional.  Reads the counter in full, tc_get_timecount()
+		 * its low bits: tc_windup() then sees the periods it missed.
+		 */
 };
 
 struct timekeep {

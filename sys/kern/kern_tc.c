@@ -79,6 +79,7 @@ struct timehands {
 	int64_t			th_adjustment;		/* [W] */
 	u_int64_t		th_scale;		/* [W] */
 	u_int	 		th_offset_count;	/* [W] */
+	u_int64_t		th_offset_count64;	/* [W] */
 	struct bintime		th_boottime;		/* [T,W] */
 	struct bintime		th_offset;		/* [W] */
 	struct bintime		th_naptime;		/* [W] */
@@ -123,6 +124,7 @@ volatile time_t time_uptime = 0;
 static int timestepwarnings;
 
 void ntp_update_second(struct timehands *);
+void tc_count64_to_bintime(u_int64_t, u_int64_t, struct bintime *);
 void tc_windup(struct bintime *, struct bintime *, int64_t *);
 
 /*
@@ -648,6 +650,22 @@ tc_update_timekeep(void)
 }
 
 /*
+ * TIMECOUNT_TO_BINTIME() for a count that does not fit in 32 bits.
+ */
+void
+tc_count64_to_bintime(u_int64_t count, u_int64_t scale, struct bintime *bt)
+{
+	struct bintime hi;
+
+	/* The upper half of the count is worth 2^32 times as much. */
+	TIMECOUNT_TO_BINTIME((u_int)(count >> 32), scale, &hi);
+	hi.sec = ((u_int64_t)hi.sec << 32) | (hi.frac >> 32);
+	hi.frac <<= 32;
+	TIMECOUNT_TO_BINTIME((u_int)count, scale, bt);
+	bintimeadd(bt, &hi, bt);
+}
+
+/*
  * Initialize the next struct timehands in the ring and make
  * it the active timehands.  Along the way we might switch to a different
  * timecounter and/or do seconds processing in NTP.  Slightly magic.
@@ -657,9 +675,9 @@ tc_windup(struct bintime *new_boottime, struct bintime *new_offset,
     int64_t *new_adjtimedelta)
 {
 	struct bintime bt;
-	struct timecounter *active_tc;
+	struct timecounter *active_tc, *tc;
 	struct timehands *th, *tho;
-	u_int64_t scale;
+	u_int64_t count64, delta64, ncount64, scale;
 	u_int delta, ncount, ogen;
 
 	if (new_boottime != NULL || new_adjtimedelta != NULL)
@@ -684,15 +702,38 @@ tc_windup(struct bintime *new_boottime, struct bintime *new_offset,
 	 * Capture a timecounter delta on the current timecounter and if
 	 * changing timecounters, a counter value from the new timecounter.
 	 * Update the offset fields accordingly.
+	 *
+	 * A counter read in full also shows the periods a late call missed;
+	 * one that ran backwards was reset and shows nothing.
 	 */
-	delta = tc_delta(th);
-	if (th->th_counter != active_tc)
-		ncount = active_tc->tc_get_timecount(active_tc);
-	else
-		ncount = 0;
+	tc = th->th_counter;
+	if (tc->tc_get_timecount64 != NULL) {
+		count64 = tc->tc_get_timecount64(tc);
+		delta = ((u_int)count64 - th->th_offset_count) &
+		    tc->tc_counter_mask;
+		delta64 = count64 - th->th_offset_count64;
+		if ((int64_t)delta64 < 0)
+			delta64 = delta;
+		th->th_offset_count64 = count64;
+	} else {
+		delta = tc_delta(th);
+		delta64 = delta;
+	}
+	ncount = 0;
+	ncount64 = 0;
+	if (th->th_counter != active_tc) {
+		if (active_tc->tc_get_timecount64 != NULL) {
+			ncount64 = active_tc->tc_get_timecount64(active_tc);
+			ncount = (u_int)ncount64;
+		} else
+			ncount = active_tc->tc_get_timecount(active_tc);
+	}
 	th->th_offset_count += delta;
 	th->th_offset_count &= th->th_counter->tc_counter_mask;
-	TIMECOUNT_TO_BINTIME(delta, th->th_scale, &bt);
+	if (delta64 == delta)
+		TIMECOUNT_TO_BINTIME(delta, th->th_scale, &bt);
+	else
+		tc_count64_to_bintime(delta64, th->th_scale, &bt);
 	bintimeadd(&th->th_offset, &bt, &th->th_offset);
 
 	/*
@@ -740,6 +781,7 @@ tc_windup(struct bintime *new_boottime, struct bintime *new_offset,
 	if (th->th_counter != active_tc) {
 		th->th_counter = active_tc;
 		th->th_offset_count = ncount;
+		th->th_offset_count64 = ncount64;
 	}
 
 	/*-

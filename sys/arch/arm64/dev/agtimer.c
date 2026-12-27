@@ -44,9 +44,11 @@ int32_t agtimer_frequency = TIMER_FREQUENCY;
 
 u_int agtimer_get_timecount_default(struct timecounter *);
 u_int agtimer_get_timecount_sun50i(struct timecounter *);
+uint64_t agtimer_get_timecount64(struct timecounter *);
 
 static struct timecounter agtimer_timecounter = {
 	.tc_get_timecount = agtimer_get_timecount_default,
+	.tc_get_timecount64 = agtimer_get_timecount64,
 	.tc_counter_mask = 0xffffffff,
 	.tc_frequency = 0,
 	.tc_name = "agtimer",
@@ -63,10 +65,14 @@ struct agtimer_softc {
 	uint64_t		sc_nsec_cycle_ratio;
 	uint64_t		sc_nsec_max;
 	void			*sc_ih;
+
+	uint64_t		sc_suspend_count;
+	uint64_t		sc_tc_skip;
 };
 
 int		agtimer_match(struct device *, void *, void *);
 void		agtimer_attach(struct device *, struct device *, void *);
+int		agtimer_activate(struct device *, int);
 int		agtimer_intr(void *);
 void		agtimer_cpu_initclocks(void);
 void		agtimer_delay(u_int);
@@ -77,7 +83,8 @@ void		agtimer_startclock(void);
 void		agtimer_trigger(void *);
 
 const struct cfattach agtimer_ca = {
-	sizeof (struct agtimer_softc), agtimer_match, agtimer_attach
+	sizeof (struct agtimer_softc), agtimer_match, agtimer_attach, NULL,
+	agtimer_activate
 };
 
 struct cfdriver agtimer_cd = {
@@ -217,6 +224,39 @@ agtimer_attach(struct device *parent, struct device *self, void *aux)
 	tc_init(&agtimer_timecounter);
 
 	agtimer_intrclock.ic_cookie = sc;
+}
+
+int
+agtimer_activate(struct device *self, int act)
+{
+	struct agtimer_softc *sc = (struct agtimer_softc *)self;
+
+	switch (act) {
+	case DVACT_SUSPEND:
+		sc->sc_suspend_count = agtimer_readcnt64();
+		break;
+	case DVACT_RESUME:
+		/*
+		 * Time suspended is not for the timecounter to count:
+		 * it goes on from its low 32 bits, as without the others.
+		 */
+		sc->sc_tc_skip += (agtimer_readcnt64() -
+		    sc->sc_suspend_count) & ~0xffffffffULL;
+		break;
+	}
+
+	return 0;
+}
+
+/*
+ * The counter in full.  libc reads its low 32 bits itself: do not scale.
+ */
+uint64_t
+agtimer_get_timecount64(struct timecounter *tc)
+{
+	struct agtimer_softc *sc = tc->tc_priv;
+
+	return agtimer_readcnt64() - sc->sc_tc_skip;
 }
 
 u_int
