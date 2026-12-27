@@ -595,8 +595,14 @@ alloc_va:
 #ifdef __HAVE_PMAP_DIRECT
 		panic("km_alloc: DIRECT single page");
 #else
+		/*
+		 * The thread that refills the reserve needs a page of it
+		 * to map more: the last ones are kept for it.
+		 */
 		mtx_enter(&uvm_km_pages.mtx);
-		while (uvm_km_pages.free == 0) {
+		while (uvm_km_pages.free <= UVM_KM_PAGES_KMTHREAD &&
+		    (uvm_km_pages.free == 0 ||
+		    curproc != uvm_km_pages.km_proc)) {
 			if (kd->kd_waitok == 0) {
 				mtx_leave(&uvm_km_pages.mtx);
 				uvm_pglistfree(&pgl);
