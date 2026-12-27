@@ -699,18 +699,26 @@ void
 arm_do_pending_intr(int pcpl)
 {
 	struct cpu_info *ci = curcpu();
-	u_long oldirqstate;
+	u_long oldirqstate, irqstate;
 	uint32_t ipending;
 
 	oldirqstate = intr_disable();
+
+	/*
+	 * The end of a hard interrupt handler calls us with interrupts
+	 * disabled.  Soft interrupts run with them enabled, at their IPL.
+	 */
+	irqstate = oldirqstate;
+	if (ci->ci_idepth > 0)
+		irqstate &= ~(PSR_I | PSR_F);
 
 #define DO_SOFTINT(si, ipl) \
 	if (ipending & SI_TO_IRQBIT(si)) {		\
 		ci->ci_ipending &= ~SI_TO_IRQBIT(si);	\
 		arm_intr_func.setipl(ipl);		\
-		intr_restore(oldirqstate);		\
+		intr_restore(irqstate);			\
 		softintr_dispatch(si);			\
-		oldirqstate = intr_disable();		\
+		intr_disable();				\
 	}
 
 	do {
@@ -724,9 +732,9 @@ arm_do_pending_intr(int pcpl)
 		if (ISSET(ipending, SI_TO_IRQBIT(SOFTINTR_XCALL))) {
 			CLR(ci->ci_ipending, SI_TO_IRQBIT(SOFTINTR_XCALL));
 			arm_intr_func.setipl(IPL_SOFTCLOCK);
-			intr_restore(oldirqstate);
+			intr_restore(irqstate);
 			cpu_xcall_dispatch(ci);
-			oldirqstate = intr_disable();
+			intr_disable();
 		}
 #endif
 #endif
