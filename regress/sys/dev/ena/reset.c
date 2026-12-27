@@ -92,6 +92,7 @@ struct ena_queue {
 	uint64_t eq_tx_completions, eq_tx_stall_last;
 	struct ena_com_io_sq *eq_tx_sq, *eq_rx_sq;
 	struct ena_com_io_cq *eq_tx_cq, *eq_rx_cq;
+	struct ifqueue *eq_ifq;
 	struct if_rxring eq_rx_ring;
 	struct mutex eq_rx_mtx;
 	void *eq_ih;
@@ -108,7 +109,9 @@ struct ena_softc {
 	struct ena_queue *sc_queues;
 	unsigned int sc_nqueues, sc_tx_ring_size, sc_rx_ring_size;
 	unsigned int sc_tx_offload_cap;
+	unsigned int sc_rx_intr_delay, sc_tx_intr_delay;
 	unsigned int sc_admin_up;
+	struct mutex sc_aenq_mtx;
 	int sc_admin_initialized, sc_rss_ready, sc_up, sc_dev_quiesced;
 	int sc_io_unacked;
 	int sc_link_state, sc_link_pending, sc_recover, sc_recover_error;
@@ -210,6 +213,8 @@ void mtx_leave(struct mutex *m) { (void)m; }
 void if_rxr_init(struct if_rxring *r, int l, int h) { r->lwm = l; r->hwm = h; }
 void ifq_clr_oactive(struct ifqueue *q) { (void)q; }
 void ifq_restart(struct ifqueue *q) { (void)q; }
+int ifq_is_oactive(struct ifqueue *q) { (void)q; return 0; }
+int ena_txeof(struct ena_queue *eq) { (void)eq; return 0; }
 void ena_com_update_intr_reg(struct ena_eth_io_intr_reg *r, int a, int b,
     bool u, bool n) { (void)r; (void)a; (void)b; (void)u; (void)n; }
 void ena_com_unmask_intr(struct ena_com_io_cq *cq,
@@ -234,7 +239,11 @@ void ena_com_admin_q_comp_intr_handler(struct ena_com_dev *d)
 	interrupts++;
 }
 void ena_com_aenq_intr_handler(struct ena_com_dev *d, void *p)
-{ (void)d; (void)p; }
+{
+	(void)d; (void)p;
+	if (!admin_live)
+		violation("events taken from destroyed rings");
+}
 
 void
 ena_quiesce(struct ena_softc *sc)

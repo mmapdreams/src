@@ -14,6 +14,7 @@ awk '
 /^ena_dev_present\(struct ena_softc \*sc\)/ { print "int"; copy = 1 }
 /^ena_reset_task\(void \*arg\)/ { print "void"; copy = 1 }
 /^ena_reset_device\(struct ena_softc \*sc\)/ { print "int"; copy = 1 }
+/^ena_aenq_poll\(struct ena_softc \*sc\)/ { print "void"; copy = 1 }
 /^ena_intr_admin\(void \*arg\)/ { print "int"; copy = 1 }
 /^ena_link_update\(struct ena_softc \*sc\)/ { print "void"; copy = 1 }
 /^ena_link_task\(void \*arg\)/ { print "void"; copy = 1 }

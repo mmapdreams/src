@@ -230,6 +230,7 @@ struct ena_softc {
 	uint8_t			 sc_dev_enaddr[ETHER_ADDR_LEN]; /* device's */
 
 	/* AENQ-driven liveness + link state. */
+	struct mutex		 sc_aenq_mtx;	/* taking events */
 	uint64_t		 sc_keep_alive_ts;	/* nsec uptime */
 	uint64_t		 sc_keep_alive_timeout;	/* nsec, 0 = disabled */
 	int			 sc_link_state;

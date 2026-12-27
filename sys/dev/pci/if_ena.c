@@ -215,6 +215,7 @@ int	ena_intr_admin(void *);
 void	ena_aenq_link_change(void *, struct ena_admin_aenq_entry *);
 void	ena_aenq_keep_alive(void *, struct ena_admin_aenq_entry *);
 void	ena_aenq_default(void *, struct ena_admin_aenq_entry *);
+void	ena_aenq_poll(struct ena_softc *);
 void	ena_tick(void *);
 void	ena_reset_task(void *);
 void	ena_link_task(void *);
@@ -353,6 +354,18 @@ static struct ena_aenq_handlers ena_aenq_handlers = {
 	.unimplemented_handler = ena_aenq_default,
 };
 
+/*
+ * Take the events the device has queued.  The admin interrupt does, and
+ * so does ena_tick() before it decides that the device has gone silent.
+ */
+void
+ena_aenq_poll(struct ena_softc *sc)
+{
+	mtx_enter(&sc->sc_aenq_mtx);
+	ena_com_aenq_intr_handler(sc->sc_ena_dev, sc);
+	mtx_leave(&sc->sc_aenq_mtx);
+}
+
 /* ------------------------------------------------------------------------ *
  * autoconf
  * ------------------------------------------------------------------------ */
@@ -422,6 +435,7 @@ ena_attach(struct device *parent, struct device *self, void *aux)
 	 * the kernel lock.  Holding it across a recovery that sleeps on the
 	 * device would stall every kernel-locked thread for the duration.
 	 */
+	mtx_init(&sc->sc_aenq_mtx, IPL_NET);
 	timeout_set(&sc->sc_tick, ena_tick, sc);
 	task_set(&sc->sc_link_task, ena_link_task, sc);
 	sc->sc_reset_tq = taskq_create(ENA_DEVNAME(sc), 1, IPL_NET,
@@ -2496,7 +2510,7 @@ ena_intr_admin(void *arg)
 	membar_consumer();
 
 	ena_com_admin_q_comp_intr_handler(ena_dev);
-	ena_com_aenq_intr_handler(ena_dev, sc);
+	ena_aenq_poll(sc);
 
 	return (1);
 }
@@ -2509,6 +2523,7 @@ void
 ena_tick(void *arg)
 {
 	struct ena_softc *sc = arg;
+	struct ena_eth_io_intr_reg intr_reg;
 	uint64_t now, timeout;
 	unsigned int i;
 
@@ -2530,9 +2545,21 @@ ena_tick(void *arg)
 		return;
 	}
 
-	/* Keep-alive deadline from ena_admin_init; 0 disables it. */
+	/*
+	 * Keep-alive deadline from ena_admin_init; 0 disables it.
+	 *
+	 * The deadline also passes when it is the kernel that is late.  The
+	 * tick can run before an admin interrupt that has been pending for
+	 * as long as the tick has been held off, and the keep-alives of all
+	 * that time are then still in the event queue.  Take them here: only
+	 * a device that has queued none is silent.
+	 */
 	now = getnsecuptime();
 	timeout = sc->sc_keep_alive_ts + sc->sc_keep_alive_timeout;
+	if (sc->sc_keep_alive_timeout != 0 && (int64_t)(now - timeout) > 0) {
+		ena_aenq_poll(sc);
+		timeout = sc->sc_keep_alive_ts + sc->sc_keep_alive_timeout;
+	}
 	if (sc->sc_keep_alive_timeout != 0 && (int64_t)(now - timeout) > 0) {
 		printf("%s: keep-alive watchdog timeout, resetting\n",
 		    ENA_DEVNAME(sc));
@@ -2564,12 +2591,30 @@ ena_tick(void *arg)
 	 * legitimately reaps nothing, which would false-trip a reset.  Reads
 	 * are unlocked like the keep-alive check above; a one-tick skew
 	 * against the IO handler is harmless against the multi-tick threshold.
+	 *
+	 * Nothing reaped is not yet nothing completed: the queue's interrupt
+	 * may be held off as the admin interrupt above, for any number of
+	 * ticks.  Completions found waiting are reaped here, the queue is
+	 * restarted as its interrupt would have, and the vector is rearmed in
+	 * case the interrupt is not late but lost.  Only a queue the device
+	 * has completed nothing for counts as stalled.
 	 */
 	for (i = 0; i < sc->sc_nqueues; i++) {
 		struct ena_queue *eq = &sc->sc_queues[i];
 		int outstanding = (eq->eq_tx_prod != eq->eq_tx_cons);
 		int progressed =
 		    (eq->eq_tx_completions != eq->eq_tx_stall_last);
+
+		if (outstanding && !progressed && ena_txeof(eq) > 0) {
+			membar_sync();
+			if (ifq_is_oactive(eq->eq_ifq))
+				ifq_restart(eq->eq_ifq);
+			ena_com_update_intr_reg(&intr_reg,
+			    sc->sc_rx_intr_delay, sc->sc_tx_intr_delay, true,
+			    false);
+			ena_com_unmask_intr(eq->eq_tx_cq, &intr_reg);
+			progressed = 1;
+		}
 
 		if (!outstanding || progressed) {
 			eq->eq_tx_stall_last = eq->eq_tx_completions;

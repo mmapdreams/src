@@ -21,14 +21,27 @@ The model emulates no DMA, MMIO or MSI-X; it needs no ENA hardware.
 
 ENA keep-alive watchdog regression
 
-watchdog.sh compiles ena_admin_init() and ena_tick() from the driver
-against a model with configurable device features and a fake clock.  It
-checks keep-alive negotiation, default and device-supplied deadlines,
-deadline boundaries, disabled keep-alive monitoring, and renegotiation
-after reset.  The TX-progress watchdog must still detect stalled queues
-when keep-alive monitoring is disabled.  The intervals between a queue's
-interrupts must be counted in the unit the device reports, and be none
-for a device without interrupt moderation.
+watchdog.sh compiles ena_admin_init(), ena_tick(), the admin interrupt
+and the keep-alive handler from the driver against a model with
+configurable device features, a fake clock, an event queue and one
+completion queue.  It checks keep-alive negotiation, default and
+device-supplied deadlines, deadline boundaries, disabled keep-alive
+monitoring, and renegotiation after reset.  The TX-progress watchdog
+must still detect stalled queues when keep-alive monitoring is disabled.
+The intervals between a queue's interrupts must be counted in the unit
+the device reports, and be none for a device without interrupt
+moderation.
+
+A tick that runs late, before the interrupts that were held off with it,
+must not reset a device that has done its part: keep-alives waiting in
+the event queue are taken and count, however late the tick, and
+completions waiting in a completion queue are reaped, the queue is
+restarted and its vector rearmed, for as many ticks as its interrupt
+stays away.  A device that has queued no keep-alive, or completes
+nothing for a packet in flight, is still reset after the same time, also
+when the tick is late and also right after a late tick.  The tick takes
+no events and reaps nothing while the interrupts keep up, and events are
+only ever taken under the mutex the interrupt and the tick share.
 
 	sh regress/sys/dev/ena/watchdog.sh sys/dev/pci/if_ena.c
 
