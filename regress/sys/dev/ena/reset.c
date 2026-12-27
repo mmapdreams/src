@@ -97,6 +97,7 @@ struct ena_queue {
 	struct mutex eq_rx_mtx;
 	void *eq_ih;
 	int posted, held;		/* RX clusters with the device, parked */
+	int fills, fills_up;		/* ring fills, of them while up */
 };
 struct ena_softc {
 	struct device sc_dev;
@@ -400,7 +401,14 @@ ena_create_io_queues(struct ena_softc *sc)
 	return 0;
 }
 
-void ena_rx_fill(struct ena_queue *eq) { eq->posted = 4; }
+/* A retry of a fill that comes up short is only armed while up. */
+void
+ena_rx_fill(struct ena_queue *eq)
+{
+	eq->posted = 4;
+	eq->fills++;
+	eq->fills_up += current->sc_up;
+}
 
 /* The device writes received frames into posted clusters while it lives. */
 void
@@ -575,12 +583,28 @@ rings_kept_full(void)
 	return 1;
 }
 
+/* Every ring is filled before the interface is up, and again after. */
+static int
+rings_filled_again(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < NQ; i++) {
+		if (queues[i].fills - queues[i].fills_up != 1 ||
+		    queues[i].fills_up != 1)
+			return 0;
+	}
+	return 1;
+}
+
 int
 main(void)
 {
 	/* bring-up */
 	setup();
 	result("up: the RX rings are kept full", rings_kept_full());
+	result("up: a ring left short is tried again once retries run",
+	    rings_filled_again());
 
 	/* ifconfig down */
 	setup();

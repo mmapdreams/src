@@ -9,7 +9,9 @@ device can fail to reset.  The cases take the interface down and recover
 it in each of those states and fail if ring or cluster memory is freed
 while the device can still write to it, if the device is left with
 queues nothing will reclaim, or if recovery does not end in a working
-interface or a retryable failure.
+interface or a retryable failure.  A bring-up must look at every RX ring
+again once the interface is up, when a retry for a ring left short can
+be armed.
 
 	make regress
 
@@ -117,22 +119,32 @@ and raises no interrupts of its own.
 
 ENA RX completion regression
 
-rx.sh compiles ena_rxeof() from the driver against a model whose
-ena_com_rx_pkt() returns scripted completions for a small ring of posted
-clusters.  It checks that good frames reach the stack intact, including
-frames the device stores at an offset into their first buffer, and that
-an error from ena_com_rx_pkt(), a buffer length above the cluster size or
-an offset that does not fit faults the ring: nothing reaped on that pass
-is passed up, it is parked for the reset, and the reset is requested
-once.  It also runs every combination of the completion's protocol,
-fragment and checksum bits and checks that a good TCP or UDP checksum is
-claimed only for an unfragmented packet of that protocol the device
-checked, and that only unfragmented TCP is offered to LRO.
+rx.sh compiles ena_rxeof(), ena_rx_fill() and ena_rx_refill() from the
+driver against a model whose ena_com_rx_pkt() returns scripted
+completions for a small ring of posted clusters.  It checks that good
+frames reach the stack intact, including frames the device stores at an
+offset into their first buffer, and that an error from ena_com_rx_pkt(),
+a buffer length above the cluster size or an offset that does not fit
+faults the ring: nothing reaped on that pass is passed up, it is parked
+for the reset, and the reset is requested once.  It also runs every
+combination of the completion's protocol, fragment and checksum bits and
+checks that a good TCP or UDP checksum is claimed only for an
+unfragmented packet of that protocol the device checked, and that only
+unfragmented TCP is offered to LRO.
+
+The fill cases run on a ring whose clusters and DMA loads can run out.
+A fill that could not get every buffer the ring should hold arms the
+retry timeout, whether the ring is left empty or only short, and the
+retry fills the ring once clusters are back.  While they stay short
+there is one retry a tick and never a second timeout, also when
+interrupts of the queue fill in between.  Nothing is armed for a ring
+that is full, for one whose accounting is broken, or while the
+interface is not up, and a retry that comes due then posts nothing.
 
 	sh regress/sys/dev/ena/rx.sh sys/dev/pci/if_ena.c
 
-The model replaces the HAL's completion parsing; it has no DMA and no
-refill path.
+The model replaces the HAL's completion parsing and descriptor
+writing; its DMA maps only record that they are loaded.
 
 ENA interrupt setup regression
 

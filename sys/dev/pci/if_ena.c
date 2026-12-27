@@ -1464,6 +1464,14 @@ ena_init(struct ena_softc *sc)
 		struct ena_queue *eq = &sc->sc_queues[i];
 		struct ena_eth_io_intr_reg intr_reg;
 
+		/*
+		 * A ring the fill above left short is tried again now that
+		 * the interface is up, which is when retries are armed.
+		 */
+		mtx_enter(&eq->eq_rx_mtx);
+		ena_rx_fill(eq);
+		mtx_leave(&eq->eq_rx_mtx);
+
 		ena_com_update_intr_reg(&intr_reg, 0, 0, true, false);
 		ena_com_unmask_intr(eq->eq_tx_cq, &intr_reg);
 		ena_com_unmask_intr(eq->eq_rx_cq, &intr_reg);
@@ -1883,10 +1891,18 @@ ena_rx_fill(struct ena_queue *eq)
 
 	if_rxr_put(&eq->eq_rx_ring, slots);
 
-	if (if_rxr_inuse(&eq->eq_rx_ring) == 0) {
+	/*
+	 * Buffers that could not be had are otherwise posted by the next
+	 * interrupt of the queue, and there may be none: the device stops
+	 * delivering to a ring that is down to a quarter of its size.  Try
+	 * again from the timeout, one try a tick, while the interface is up.
+	 */
+	if (slots > 0 && sc->sc_up && !eq->eq_rx_fault &&
+	    !timeout_pending(&eq->eq_rx_refill))
 		timeout_add(&eq->eq_rx_refill, 1);
+
+	if (if_rxr_inuse(&eq->eq_rx_ring) == 0)
 		return;
-	}
 
 	ena_com_write_sq_doorbell(eq->eq_rx_sq);
 	eq->eq_kst_rx_doorbells++;
